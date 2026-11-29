@@ -12,7 +12,10 @@ public interface EntityAttackListener extends Listener {
 	final class EntityAttackEvent extends Event<EntityAttackListener> {
 		public final Entity target;
 
-		public EntityAttackEvent(Entity target) {
+		public final boolean wasSprinting;
+
+		public EntityAttackEvent(Entity target, boolean wasSprinting) {
+			this.wasSprinting = wasSprinting;
 			this.target = target;
 		}
 

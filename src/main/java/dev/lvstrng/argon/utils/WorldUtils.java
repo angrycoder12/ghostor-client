@@ -3,13 +3,14 @@ package dev.lvstrng.argon.utils;
 import dev.lvstrng.argon.Argon;
 import dev.lvstrng.argon.module.modules.client.Friends;
 import dev.lvstrng.argon.module.modules.misc.AntiBot;
+import dev.lvstrng.argon.module.modules.misc.Teams;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
-import net.minecraft.world.effect.MobEffects;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
@@ -30,7 +31,8 @@ import static dev.lvstrng.argon.Argon.mc;
 
 public final class WorldUtils {
 	public static boolean isDeadBodyNearby() {
-		return mc.level.players().parallelStream()
+		if (mc.level == null || mc.player == null) return false;
+		return mc.level.players().stream()
 				.filter(e -> e != mc.player)
 				.filter(e -> e.distanceToSqr(mc.player) <= 36)
 				.anyMatch(LivingEntity::isDeadOrDying);
@@ -44,7 +46,7 @@ public final class WorldUtils {
 		for (Entity e : mc.level.entitiesForRendering()) {
 			float d = e.distanceTo(toPlayer);
 
-			if (e != toPlayer && d <= radius && mc.player.hasLineOfSight(e) == seeOnly) {
+			if (e != toPlayer && d <= radius && (!seeOnly || toPlayer.hasLineOfSight(e))) {
 				if (d < mr) {
 					mr = d;
 					entity = e;
@@ -69,10 +71,10 @@ public final class WorldUtils {
 
 			float distance = (float) distance(toPlayer.position(), player.position());
 
-			if(excludeFriends && Argon.INSTANCE.getModuleManager().getModule(Friends.class).disableAimAssist.getValue() && Argon.INSTANCE.getFriendManager().isFriend(player))
+			if (excludeFriends && !isValidCombatAimTarget(player))
 				continue;
 
-			if (distance <= range && player.hasLineOfSight(toPlayer) == seeOnly) {
+			if (distance <= range && (!seeOnly || toPlayer.hasLineOfSight(player))) {
 				if (distance < minRange) {
 					minRange = distance;
 					minPlayer = player;
@@ -85,8 +87,26 @@ public final class WorldUtils {
 
 	/** Shared mandatory player validity gate used before combat target selection/attacks. */
 	public static boolean isValidCombatPlayer(Player player) {
-		return player != null && player != mc.player && player.isAlive()
-				&& !player.isRemoved() && !player.isSpectator() && !AntiBot.bot(player);
+		if (player == null || player == mc.player || !player.isAlive()
+				|| player.isRemoved() || player.isSpectator() || AntiBot.bot(player)) return false;
+		Teams teams = Argon.INSTANCE.getModuleManager().getModule(Teams.class);
+		return teams == null || !teams.isTeammate(player);
+	}
+
+	/** Validity gate for modules that select or rotate toward a player. */
+	public static boolean isValidCombatAimTarget(Player player) {
+		if (!isValidCombatPlayer(player)) return false;
+		Friends friends = Argon.INSTANCE.getModuleManager().getModule(Friends.class);
+		return friends == null || !friends.isEnabled() || !friends.disableAimAssist.getValue()
+				|| !Argon.INSTANCE.getFriendManager().isFriend(player);
+	}
+
+	/** Validity gate for automated attacks. Friend protection is active only while Friends is enabled. */
+	public static boolean isValidCombatAttackTarget(Player player) {
+		if (!isValidCombatPlayer(player)) return false;
+		Friends friends = Argon.INSTANCE.getModuleManager().getModule(Friends.class);
+		return friends == null || !friends.isEnabled() || !friends.antiAttack.getValue()
+				|| !Argon.INSTANCE.getFriendManager().isFriend(player);
 	}
 
 	public static Vec3 getPlayerLookVec(float yaw, float pitch) {
@@ -136,10 +156,8 @@ public final class WorldUtils {
 			Vec3 vec3d4 = entityHitResult.getLocation();
 			double g = cameraPosVec.distanceToSqr(vec3d4);
 
-			if ((distance > distance && g > Math.pow(distance, 2)) || (g < e || result == null)) {
-				result = g > Math.pow(distance, 2)
-						? BlockHitResult.miss(vec3d4, Direction.getApproximateNearest(rotationVec.x, rotationVec.y, rotationVec.z), BlockPos.containing(vec3d4))
-						: entityHitResult;
+			if (g < e || result == null) {
+				result = entityHitResult;
 			}
 		}
 
@@ -147,9 +165,10 @@ public final class WorldUtils {
 	}
 
 
-	public static void placeBlock(BlockHitResult blockHit, boolean swingHand) {
+	public static boolean placeBlock(BlockHitResult blockHit, boolean swingHand) {
 		InteractionResult result = mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, blockHit);
 		if (result.consumesAction() && swingHand) mc.player.swing(InteractionHand.MAIN_HAND);
+		return result.consumesAction();
 	}
 
 	public static Stream<LevelChunk> getLoadedChunks() {
@@ -228,13 +247,28 @@ public final class WorldUtils {
 	}
 
 	public static boolean isCrit(Player player, Entity target) {
-		return player.getAttackStrengthScale(0.5F) > 0.9F && player.fallDistance > 0.0F && !player.onGround() && !player.onClimbable() && !player.isUnderWater() && !player.hasEffect(MobEffects.BLINDNESS) && target instanceof LivingEntity;
+		return player.getAttackStrengthScale(0.5F) > 0.9F && player.fallDistance > 0
+				&& !player.onGround() && !player.onClimbable() && !player.isInWater()
+				&& !player.isMobilityRestricted() && !player.isPassenger() && !player.isSprinting()
+				&& target instanceof LivingEntity;
 	}
 
-	public static void hitEntity(Entity entity, boolean swingHand) {
+	public static boolean canAttack(Entity target) {
+		if (mc.player == null || mc.level == null || mc.gameMode == null || mc.gameMode.isSpectator()
+				|| mc.player.isDeadOrDying() || mc.player.isHandsBusy() || target == null || target == mc.player
+				|| target.level() != mc.level || target.isRemoved() || !target.isAlive() || !target.isAttackable()) return false;
+		if (target instanceof Player player && !isValidCombatAttackTarget(player)) return false;
+		ItemStack stack = mc.player.getMainHandItem();
+		return stack.isItemEnabled(mc.level.enabledFeatures()) && !mc.player.cannotAttackWithItem(stack, 0)
+				&& !stack.has(DataComponents.PIERCING_WEAPON)
+				&& mc.player.isWithinAttackRange(stack, target.getBoundingBox(), 0);
+	}
+
+	public static boolean hitEntity(Entity entity, boolean swingHand) {
+		if (!canAttack(entity)) return false;
 		mc.gameMode.attack(mc.player, entity);
 
-		if (swingHand)
-			mc.player.swing(InteractionHand.MAIN_HAND);
+		if (swingHand) mc.player.swing(InteractionHand.MAIN_HAND);
+		return true;
 	}
 }

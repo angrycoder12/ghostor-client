@@ -110,7 +110,7 @@ public final class BlockSelectorScreen {
 		GhostorTheme.glowOutline(context, panelX, panelY, panelX + panelWidth, panelY + panelHeight,
 				GhostorTheme.RADIUS);
 		GhostorTheme.panel(context, panelX, panelY, panelX + panelWidth, panelY + panelHeight,
-				GhostorTheme.SURFACE_GLASS, GhostorTheme.RADIUS);
+				GhostorTheme.windowColor(GhostorTheme.SURFACE_GLASS), GhostorTheme.RADIUS);
 		GhostorTheme.outline(context, panelX, panelY, panelX + panelWidth, panelY + panelHeight,
 				GhostorTheme.ACCENT_BORDER, GhostorTheme.RADIUS);
 

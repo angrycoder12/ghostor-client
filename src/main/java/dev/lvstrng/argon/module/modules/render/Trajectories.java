@@ -3,6 +3,7 @@ package dev.lvstrng.argon.module.modules.render;
 import dev.lvstrng.argon.event.events.GameRenderListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.modules.render.trajectory.ProjectilePathSimulator;
 import dev.lvstrng.argon.module.modules.render.trajectory.ProjectilePathSimulator.Path;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
@@ -18,7 +19,8 @@ import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
 /** Projectile-specific prediction based on Meteor's simulator behavior. */
-public final class Trajectories extends Module implements GameRenderListener {
+public final class Trajectories extends Module implements GameRenderListener, WorldStateResettable {
+	private static final int MAX_RENDER_SEGMENTS = 200;
 	private final NumberSetting thickness = new NumberSetting("Line Thickness", 1, 10, 2, 1);
 	private final ColorSetting lineColor = new ColorSetting("Line Color", new Color(116, 92, 255, 210));
 	private final BooleanSetting impactBox = new BooleanSetting("Impact Box", true);
@@ -35,17 +37,24 @@ public final class Trajectories extends Module implements GameRenderListener {
 	}
 
 	@Override public void onEnable() { eventManager.add(GameRenderListener.class, this); super.onEnable(); }
-	@Override public void onDisable() { eventManager.remove(GameRenderListener.class, this); super.onDisable(); }
+	@Override public void onDisable() { eventManager.remove(GameRenderListener.class, this); resetWorldState(); super.onDisable(); }
 
 	@Override
 	public void onGameRender(GameRenderEvent event) {
 		if (mc.player == null || mc.level == null || mc.gui.screen() != null) return;
 		Path path = simulator.simulate(mc.player, event.delta, allProjectiles.getValue(), maxSteps.getValueInt());
 		if (path == null || path.points().size() < 2) return;
-		for (int i = 1; i < path.points().size(); i++) {
-			RenderUtils.renderLine(lineColor.getColor(), path.points().get(i - 1), path.points().get(i),
+		int finalIndex = path.points().size() - 1;
+		int stride = Math.max(1, (int) Math.ceil(finalIndex / (double) MAX_RENDER_SEGMENTS));
+		int previous = 0;
+		for (int i = stride; i <= finalIndex; i += stride) {
+			int current = Math.min(i, finalIndex);
+			RenderUtils.renderLine(lineColor.getColor(), path.points().get(previous), path.points().get(current),
 					thickness.getValueFloat(), throughWalls.getValue());
+			previous = current;
 		}
+		if (previous < finalIndex) RenderUtils.renderLine(lineColor.getColor(), path.points().get(previous),
+				path.points().get(finalIndex), thickness.getValueFloat(), throughWalls.getValue());
 		if (impactBox.getValue() && path.hit() != null && path.hit().getType() != HitResult.Type.MISS) {
 			AABB marker = impactMarker(path.hit());
 			Color fill = impactColor.getColor();
@@ -72,5 +81,10 @@ public final class Trajectories extends Module implements GameRenderListener {
 		}
 		return new AABB(point.x - half, point.y - half, point.z - half,
 				point.x + half, point.y + half, point.z + half);
+	}
+
+	@Override
+	public void resetWorldState() {
+		simulator.reset();
 	}
 }

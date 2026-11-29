@@ -3,17 +3,18 @@ package dev.lvstrng.argon.module.modules.combat;
 import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.BlockUtils;
 import dev.lvstrng.argon.utils.EncryptedString;
 import net.minecraft.core.BlockPos;
-import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.phys.BlockHitResult;
-import org.lwjgl.glfw.GLFW;
+import dev.lvstrng.argon.imixin.IKeyBinding;
+import net.minecraft.world.attribute.EnvironmentAttributes;
 
-public final class DoubleAnchor extends Module implements TickListener {
+public final class DoubleAnchor extends Module implements TickListener, WorldStateResettable {
 	public DoubleAnchor() {
 		super(EncryptedString.of("Double Anchor"),
 				EncryptedString.of("Helps you do the air place/double anchor"),
@@ -35,17 +36,24 @@ public final class DoubleAnchor extends Module implements TickListener {
 	@Override
 	public void onDisable() {
 		eventManager.remove(TickListener.class, this);
+		resetInteraction();
 		super.onDisable();
 	}
 
 	@Override
 	public void onTick() {
-		if (mc.gui.screen() == null) {
-			assert mc.player != null;
+		if (mc.player == null || mc.level == null || mc.gameMode == null || mc.gui.screen() != null
+				|| mc.level.environmentAttributes().getDimensionValue(EnvironmentAttributes.RESPAWN_ANCHOR_WORKS)) {
+			resetInteraction();
+			return;
+		}
+		if (!((IKeyBinding) mc.options.keyUse).isActuallyPressed()) {
+			resetInteraction();
+			return;
+		}
+		{
 			if (mc.player.getMainHandItem().is(Items.RESPAWN_ANCHOR)) {
-				assert mc.level != null;
 				if (mc.hitResult instanceof BlockHitResult h && BlockUtils.isAnchorCharged(h.getBlockPos())) {
-					if (GLFW.glfwGetMouseButton(mc.getWindow().handle(), GLFW.GLFW_MOUSE_BUTTON_RIGHT) == GLFW.GLFW_PRESS) {
 						if (h.getBlockPos().equals(pos)) {
 							if (count >= 1) return;
 						} else {
@@ -53,11 +61,19 @@ public final class DoubleAnchor extends Module implements TickListener {
 							count = 0;
 						}
 
-						mc.getConnection().send(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, h, 0));
-						count++;
-					}
-				}
-			}
+						if (mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, h).consumesAction()) count++;
+				} else resetInteraction();
+			} else resetInteraction();
 		}
+	}
+
+	private void resetInteraction() {
+		pos = null;
+		count = 0;
+	}
+
+	@Override
+	public void resetWorldState() {
+		resetInteraction();
 	}
 }

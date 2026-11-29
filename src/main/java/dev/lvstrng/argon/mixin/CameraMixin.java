@@ -3,6 +3,7 @@ package dev.lvstrng.argon.mixin;
 import dev.lvstrng.argon.event.EventManager;
 import dev.lvstrng.argon.event.events.CameraUpdateListener;
 import dev.lvstrng.argon.module.modules.misc.Freecam;
+import dev.lvstrng.argon.module.modules.misc.FreeLook;
 import dev.lvstrng.argon.module.modules.misc.Scaffold;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
@@ -33,7 +34,10 @@ public abstract class CameraMixin {
 	@Inject(method = "alignWithEntity", at = @At("TAIL"))
 	private void ghostor$applyScaffoldForwardCamera(float partialTick, CallbackInfo ci) {
 		Minecraft minecraft = Minecraft.getInstance();
-		if (minecraft.options.getCameraType().isFirstPerson()
+		FreeLook freeLook = FreeLook.enabledInstance();
+		if (freeLook != null) {
+			setRotation(freeLook.cameraYaw(), freeLook.cameraPitch());
+		} else if (minecraft.options.getCameraType().isFirstPerson()
 				&& Scaffold.shouldOverrideForwardCamera()) {
 			setRotation(Scaffold.forwardCameraYaw(), Scaffold.forwardCameraPitch());
 		}

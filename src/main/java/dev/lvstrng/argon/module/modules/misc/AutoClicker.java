@@ -9,7 +9,6 @@ import dev.lvstrng.argon.module.setting.ModeSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
 import dev.lvstrng.argon.utils.MathUtils;
-import dev.lvstrng.argon.utils.MouseSimulation;
 import dev.lvstrng.argon.utils.TimerUtils;
 import dev.lvstrng.argon.utils.WorldUtils;
 import net.minecraft.core.component.DataComponents;
@@ -41,7 +40,7 @@ public final class AutoClicker extends Module implements TickListener {
 				-1,
 				Category.MISC);
 
-		addSettings(onlyWeapon, onClick, delay, chance, mode);
+		addSettings(onlyWeapon, onlyBlocks, onClick, delay, chance, mode);
 	}
 
 	@Override
@@ -98,10 +97,11 @@ public final class AutoClicker extends Module implements TickListener {
 		if (mainhand instanceof ProjectileWeaponItem || offhand instanceof ProjectileWeaponItem)
 			return;
 
-		if (onClick.getValue() && GLFW.glfwGetMouseButton(mc.getWindow().handle(), GLFW.GLFW_MOUSE_BUTTON_RIGHT) != GLFW.GLFW_PRESS)
+		if (onlyBlocks.getValue() && mc.hitResult.getType() != HitResult.Type.BLOCK)
 			return;
 
-		MouseSimulation.mouseClick(GLFW.GLFW_MOUSE_BUTTON_RIGHT);
+		if (onClick.getValue() && GLFW.glfwGetMouseButton(mc.getWindow().handle(), GLFW.GLFW_MOUSE_BUTTON_RIGHT) != GLFW.GLFW_PRESS)
+			return;
 
 		((MinecraftClientAccessor) mc).invokeStartUseItem();
 		timer.reset();
@@ -122,8 +122,6 @@ public final class AutoClicker extends Module implements TickListener {
 
 		if (onClick.getValue() && GLFW.glfwGetMouseButton(mc.getWindow().handle(), GLFW.GLFW_MOUSE_BUTTON_LEFT) != GLFW.GLFW_PRESS)
 			return;
-
-		MouseSimulation.mouseClick(GLFW.GLFW_MOUSE_BUTTON_LEFT);
 
 		((MinecraftClientAccessor) mc).invokeStartAttack();
 		timer.reset();

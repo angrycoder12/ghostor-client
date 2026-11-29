@@ -1,11 +1,14 @@
 package dev.lvstrng.argon.module.modules.combat;
 
 import dev.lvstrng.argon.event.events.ItemUseListener;
+import dev.lvstrng.argon.event.events.BlockUpdateListener;
+import net.minecraft.world.attribute.EnvironmentAttributes;
 import dev.lvstrng.argon.event.events.TickListener;
+import dev.lvstrng.argon.imixin.IKeyBinding;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
-import dev.lvstrng.argon.module.setting.KeybindSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.*;
 import org.lwjgl.glfw.GLFW;
@@ -22,10 +25,9 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 
 //not mine
-public final class AnchorMacro extends Module implements TickListener, ItemUseListener {
+public final class AnchorMacro extends Module implements TickListener, BlockUpdateListener, WorldStateResettable {
 	private final BooleanSetting whileUse = new BooleanSetting(EncryptedString.of("While Use"), true).setDescription(EncryptedString.of("If it should trigger while eating/using shield"));
 	private final BooleanSetting stopOnKill = new BooleanSetting(EncryptedString.of("Stop on Kill"), false).setDescription(EncryptedString.of("Doesn't anchor if body nearby"));
-	private final BooleanSetting clickSimulation = new BooleanSetting(EncryptedString.of("Click Simulation"), false).setDescription(EncryptedString.of("Makes the CPS hud think you're legit"));
 	private final NumberSetting switchDelay = new NumberSetting(EncryptedString.of("Switch Delay"), 0, 20, 0, 1);
 	private final NumberSetting switchChance = new NumberSetting(EncryptedString.of("Switch Chance"), 0, 100, 100, 1);
 	private final NumberSetting placeChance = new NumberSetting(EncryptedString.of("Place Chance"), 0, 100, 100, 1).setDescription(EncryptedString.of("Randomization"));
@@ -40,8 +42,12 @@ public final class AnchorMacro extends Module implements TickListener, ItemUseLi
 	private int switchClock = 0;
 	private int glowstoneClock = 0;
 	private int explodeClock = 0;
+	private int borrowedSlot = -1;
+	private int previousSlot = -1;
+	private boolean useKeySuppressed;
 
-	//hashset cuz in a hashset stuff cant repeat iirc
+	private BlockPos pendingAnchor;
+	private int pendingUntil;
 	private final Set<BlockPos> ownedAnchors = new HashSet<>();
 
 	public AnchorMacro() {
@@ -49,46 +55,93 @@ public final class AnchorMacro extends Module implements TickListener, ItemUseLi
 				EncryptedString.of("Automatically blows up respawn anchors for you"),
 				-1,
 				Category.COMBAT);
-		addSettings(whileUse, stopOnKill, clickSimulation, placeChance, switchDelay, switchChance, glowstoneDelay, glowstoneChance, explodeDelay, explodeChance, explodeSlot, onlyOwn, onlyCharge);
+		addSettings(whileUse, stopOnKill, placeChance, switchDelay, switchChance, glowstoneDelay, glowstoneChance, explodeDelay, explodeChance, explodeSlot, onlyOwn, onlyCharge);
 	}
 
 	@Override
 	public void onEnable() {
 		eventManager.add(TickListener.class, this);
-		eventManager.add(ItemUseListener.class, this);
+
+		eventManager.add(BlockUpdateListener.class, this);
 		switchClock = 0;
 		glowstoneClock = 0;
 		explodeClock = 0;
+		ownedAnchors.clear();
+		pendingAnchor = null;
+		previousSlot = -1;
+		useKeySuppressed = false;
 		super.onEnable();
 	}
 
 	@Override
 	public void onDisable() {
 		eventManager.remove(TickListener.class, this);
-		eventManager.remove(ItemUseListener.class, this);
+
+		eventManager.remove(BlockUpdateListener.class, this);
+		restoreSlot();
+		ownedAnchors.clear();
+		pendingAnchor = null;
 		super.onDisable();
 	}
 
 	@Override
+	public void resetWorldState() {
+		restoreSlot();
+		ownedAnchors.clear();
+		pendingAnchor = null;
+		switchClock = 0;
+		glowstoneClock = 0;
+		explodeClock = 0;
+	}
+
+	@Override
 	public void onTick() {
-		if (mc.gui.screen() != null)
+		if (mc.player == null || mc.level == null || mc.gameMode == null) {
+			restoreSlot();
+			ownedAnchors.clear();
+			pendingAnchor = null;
 			return;
+		}
 
-		if (((mc.player.getMainHandItem().getItem().components().has(DataComponents.FOOD) || mc.player.getMainHandItem().getItem() instanceof ShieldItem || mc.player.getOffhandItem().getItem() instanceof ShieldItem || mc.player.getOffhandItem().getItem().components().has(DataComponents.FOOD)) && GLFW.glfwGetMouseButton(mc.getWindow().handle(), GLFW.GLFW_MOUSE_BUTTON_RIGHT) == GLFW.GLFW_PRESS) && whileUse.getValue())
+		if (mc.gui.screen() != null || AutoGap.pausesDirectCombat() || mc.level.environmentAttributes().getDimensionValue(EnvironmentAttributes.RESPAWN_ANCHOR_WORKS)) {
+			restoreSlot();
 			return;
+		}
 
-		if(stopOnKill.getValue() && WorldUtils.isDeadBodyNearby())
+		if (pendingAnchor != null && mc.player.tickCount > pendingUntil) pendingAnchor = null;
+		boolean rightClickDown = ((IKeyBinding) mc.options.keyUse).isActuallyPressed();
+		if (!rightClickDown) {
+			restoreSlot();
 			return;
+		}
+		if (!(mc.hitResult instanceof BlockHitResult targetHit)
+				|| !BlockUtils.isBlock(targetHit.getBlockPos(), Blocks.RESPAWN_ANCHOR)) {
+			restoreSlot();
+			return;
+		}
+
+		if (((mc.player.getMainHandItem().getItem().components().has(DataComponents.FOOD) || mc.player.getMainHandItem().getItem() instanceof ShieldItem || mc.player.getOffhandItem().getItem() instanceof ShieldItem || mc.player.getOffhandItem().getItem().components().has(DataComponents.FOOD)) && mc.player.isUsingItem()) && !whileUse.getValue()) {
+			restoreSlot();
+			return;
+		}
+
+		if(stopOnKill.getValue() && WorldUtils.isDeadBodyNearby()) {
+			restoreSlot();
+			return;
+		}
 
 		int randomInt = MathUtils.randomInt(1, 100);
 
-		if (KeyUtils.isKeyPressed(GLFW.GLFW_MOUSE_BUTTON_RIGHT)) {
-			if (mc.hitResult instanceof BlockHitResult hit) {
-				if (BlockUtils.isBlock(hit.getBlockPos(), Blocks.RESPAWN_ANCHOR)) {
+		if (rightClickDown) {
+			BlockHitResult hit = targetHit;
 					if (onlyOwn.getValue() && !ownedAnchors.contains(hit.getBlockPos()))
+					{
+						restoreSlot();
 						return;
+					}
 
 					mc.options.keyUse.setDown(false);
+					useKeySuppressed = true;
 
 					if (BlockUtils.isAnchorNotCharged(hit.getBlockPos())) {
 						randomInt = MathUtils.randomInt(1, 100);
@@ -104,7 +157,8 @@ public final class AnchorMacro extends Module implements TickListener, ItemUseLi
 
 								if(randomInt <= switchChance.getValueInt()) {
 									switchClock = 0;
-									InventoryUtils.selectItemFromHotbar(Items.GLOWSTONE);
+									captureSlot();
+									if (InventoryUtils.selectItemFromHotbar(Items.GLOWSTONE)) borrowedSlot = mc.player.getInventory().getSelectedSlot();
 								}
 							}
 
@@ -119,9 +173,6 @@ public final class AnchorMacro extends Module implements TickListener, ItemUseLi
 								if(randomInt <= glowstoneChance.getValueInt()) {
 									glowstoneClock = 0;
 
-									if (clickSimulation.getValue())
-										MouseSimulation.mouseClick(GLFW.GLFW_MOUSE_BUTTON_RIGHT);
-
 									WorldUtils.placeBlock(hit, true);
 								}
 							}
@@ -129,6 +180,10 @@ public final class AnchorMacro extends Module implements TickListener, ItemUseLi
 					}
 
 					if (BlockUtils.isAnchorCharged(hit.getBlockPos())) {
+						if (onlyCharge.getValue()) {
+							restoreSlot();
+							return;
+						}
 						int slot = explodeSlot.getValueInt() - 1;
 
 						if (mc.player.getInventory().getSelectedSlot() != slot) {
@@ -139,7 +194,9 @@ public final class AnchorMacro extends Module implements TickListener, ItemUseLi
 
 							if(randomInt <= switchChance.getValueInt()) {
 								switchClock = 0;
-								mc.player.getInventory().setSelectedSlot(slot);
+								captureSlot();
+								borrowedSlot = slot;
+								InventoryUtils.setInvSlot(slot);
 							}
 						}
 
@@ -154,63 +211,38 @@ public final class AnchorMacro extends Module implements TickListener, ItemUseLi
 							if(randomInt <= explodeChance.getValueInt()) {
 								explodeClock = 0;
 
-								if (!onlyCharge.getValue()) {
-									if (clickSimulation.getValue())
-										MouseSimulation.mouseClick(GLFW.GLFW_MOUSE_BUTTON_RIGHT);
-
-									WorldUtils.placeBlock(hit, true);
-
-									ownedAnchors.remove(hit.getBlockPos());
-								}
+								if (WorldUtils.placeBlock(hit, true)) ownedAnchors.remove(hit.getBlockPos());
 							}
 						}
 					}
-				}
-			}
 		}
 	}
 
-	@Override
-	public void onItemUse(ItemUseEvent event) {
-		if (mc.hitResult instanceof BlockHitResult hitResult && hitResult.getType() == HitResult.Type.BLOCK) {
-			if (mc.player.getMainHandItem().getItem() == Items.RESPAWN_ANCHOR) {
-				Direction dir = hitResult.getDirection();
-				BlockPos pos = hitResult.getBlockPos();
+	private void captureSlot() {
+		if (previousSlot == -1 && mc.player != null)
+			previousSlot = mc.player.getInventory().getSelectedSlot();
+	}
 
-				if (!mc.level.getBlockState(pos).canBeReplaced()) {
-					switch (dir) {
-						case UP: {
-							ownedAnchors.add(pos.offset(0, 1, 0));
-							break;
-						}
-						case DOWN: {
-							ownedAnchors.add(pos.offset(0, -1, 0));
-							break;
-						}
-						case EAST: {
-							ownedAnchors.add(pos.offset(1, 0, 0));
-							break;
-						}
-						case WEST: {
-							ownedAnchors.add(pos.offset(-1, 0, 0));
-							break;
-						}
-						case NORTH: {
-							ownedAnchors.add(pos.offset(0, 0, -1));
-							break;
-						}
-						case SOUTH: {
-							ownedAnchors.add(pos.offset(0, 0, 1));
-							break;
-						}
-					}
-				} else ownedAnchors.add(pos);
-			}
-
-			BlockPos bp = hitResult.getBlockPos();
-
-			if(BlockUtils.isAnchorCharged(bp))
-				ownedAnchors.remove(bp);
+	private void restoreSlot() {
+		if (previousSlot != -1 && mc.player != null && mc.player.getInventory().getSelectedSlot() == borrowedSlot)
+			InventoryUtils.setInvSlot(previousSlot);
+		previousSlot = -1;
+		if (useKeySuppressed) {
+			((IKeyBinding) mc.options.keyUse).resetPressed();
+			useKeySuppressed = false;
 		}
+	}
+
+	public void observePlacement(BlockPos placed) {
+		if (!isEnabled() || isClientDisabled() || mc.player == null) return;
+		pendingAnchor = placed.immutable();
+		pendingUntil = mc.player.tickCount + 20;
+	}
+
+	@Override public void onBlockUpdate(BlockUpdateEvent event) {
+		if (!event.state.is(Blocks.RESPAWN_ANCHOR)) ownedAnchors.remove(event.pos);
+		else if (event.pos.equals(pendingAnchor) && mc.player != null && mc.player.tickCount <= pendingUntil)
+			ownedAnchors.add(event.pos);
+		if (event.pos.equals(pendingAnchor)) pendingAnchor = null;
 	}
 }

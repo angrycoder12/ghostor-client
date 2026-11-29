@@ -1,14 +1,19 @@
 package dev.lvstrng.argon.module.modules.misc;
 
+import dev.lvstrng.argon.Argon;
 import dev.lvstrng.argon.event.events.HudListener;
 import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.imixin.IKeyBinding;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.MinMaxSetting;
 import dev.lvstrng.argon.module.setting.ModeSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
+import dev.lvstrng.argon.utils.action.ActionCoordinator.InputKey;
+import dev.lvstrng.argon.utils.action.ActionLifetime;
+import dev.lvstrng.argon.utils.action.ActionPriorities;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
@@ -17,7 +22,7 @@ import java.awt.Color;
 import java.util.concurrent.ThreadLocalRandom;
 
 /** Edge-aware bridging assistance using the regular 26.2 key/input pipeline. */
-public final class SafeWalk extends Module implements TickListener, HudListener {
+public final class SafeWalk extends Module implements TickListener, HudListener, WorldStateResettable {
     public enum BlockDisplay {
         BLOCKS_IN_TOTAL,
         BLOCKS_IN_CURRENT_STACK
@@ -61,6 +66,11 @@ public final class SafeWalk extends Module implements TickListener, HudListener 
         resetState();
         super.onDisable();
     }
+
+	@Override
+	public void resetWorldState() {
+		resetState();
+	}
 
     @Override
     public void onTick() {
@@ -130,8 +140,7 @@ public final class SafeWalk extends Module implements TickListener, HudListener 
         int color = blocks < 16 ? Color.RED.getRGB()
                 : blocks < 32 ? Color.ORANGE.getRGB()
                 : blocks < 128 ? Color.YELLOW.getRGB()
-                : blocks > 128 ? Color.GREEN.getRGB()
-                : Color.BLACK.getRGB();
+				: Color.GREEN.getRGB();
         String text = blocks + " blocks";
         GuiGraphicsExtractor context = event.context;
         int x = (context.guiWidth() - mc.font.width(text)) / 2;
@@ -166,8 +175,9 @@ public final class SafeWalk extends Module implements TickListener, HudListener 
     }
 
     private void setModuleShift(boolean pressed) {
-        boolean physical = ((IKeyBinding) mc.options.keyShift).isActuallyPressed();
-        mc.options.keyShift.setDown(pressed || physical);
+		Argon.INSTANCE.getActionCoordinator().requestInput(this, InputKey.SNEAK, pressed,
+				false, ActionPriorities.MOVEMENT_ASSIST, ActionLifetime.TIMED, 2,
+				"SafeWalk edge sneak");
     }
 
     private void clearBridgeState() {
@@ -179,8 +189,7 @@ public final class SafeWalk extends Module implements TickListener, HudListener 
     private void resetState() {
         shouldBridge = false;
         releaseAfter = 0;
-        if (mc.options != null) {
-            setModuleShift(false);
-        }
+		if (Argon.INSTANCE != null && Argon.INSTANCE.getActionCoordinator() != null)
+			Argon.INSTANCE.getActionCoordinator().releaseInput(this, InputKey.SNEAK);
     }
 }

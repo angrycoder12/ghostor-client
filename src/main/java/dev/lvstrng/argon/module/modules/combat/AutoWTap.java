@@ -1,29 +1,28 @@
 package dev.lvstrng.argon.module.modules.combat;
 
-import dev.lvstrng.argon.event.events.HudListener;
-import dev.lvstrng.argon.event.events.PacketSendListener;
+import dev.lvstrng.argon.Argon;
+import dev.lvstrng.argon.event.events.TickListener;
+import dev.lvstrng.argon.event.events.EntityAttackListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
+import dev.lvstrng.argon.imixin.IKeyBinding;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.MinMaxSetting;
-import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
 import dev.lvstrng.argon.utils.TimerUtils;
-import net.minecraft.network.protocol.game.ServerboundInteractPacket;
-import net.minecraft.world.InteractionHand;
-import net.minecraft.world.phys.Vec3;
-import org.lwjgl.glfw.GLFW;
+import dev.lvstrng.argon.utils.action.ActionCoordinator.InputKey;
+import dev.lvstrng.argon.utils.action.ActionLifetime;
+import dev.lvstrng.argon.utils.action.ActionPriorities;
 
-public final class AutoWTap extends Module implements PacketSendListener, HudListener {
+public final class AutoWTap extends Module implements EntityAttackListener, TickListener, WorldStateResettable {
 	private final MinMaxSetting delay = new MinMaxSetting(EncryptedString.of("Delay"), 0, 1000, 1,230, 270);
 	private final BooleanSetting inAir = new BooleanSetting(EncryptedString.of("In Air"), false)
 			.setDescription(EncryptedString.of("Whether it should W tap in air"));
 	private final TimerUtils sprintTimer = new TimerUtils();
-	private final TimerUtils tapTimer = new TimerUtils();
 	private boolean holdingForward;
 	private boolean sprinting;
 	private int currentDelay;
-	private boolean jumpedWhileHitting;
 
 	public AutoWTap() {
 		super(EncryptedString.of("Auto WTap"),
@@ -35,76 +34,91 @@ public final class AutoWTap extends Module implements PacketSendListener, HudLis
 
 	@Override
 	public void onEnable() {
-		eventManager.add(PacketSendListener.class, this);
-		eventManager.add(HudListener.class, this);
+		eventManager.add(EntityAttackListener.class, this);
+		eventManager.add(TickListener.class, this);
 		currentDelay = delay.getRandomValueInt();
-		jumpedWhileHitting = false;
+
 		super.onEnable();
 	}
 
 	@Override
 	public void onDisable() {
-		eventManager.remove(PacketSendListener.class, this);
-		eventManager.remove(HudListener.class, this);
+		eventManager.remove(EntityAttackListener.class, this);
+		eventManager.remove(TickListener.class, this);
+		resetInput();
 		super.onDisable();
 	}
 
 	@Override
-	public void onRenderHud(HudEvent event) {
-		if (GLFW.glfwGetKey(mc.getWindow().handle(), GLFW.GLFW_KEY_W) != 1) {
+	public void onTick() {
+		if (mc.player == null || !mc.player.isAlive() || mc.options == null || mc.gui.screen() != null) {
+			resetInput();
+			return;
+		}
+		if (!((IKeyBinding) mc.options.keyUp).isActuallyPressed()) {
 			sprinting = false;
 			holdingForward = false;
+			Argon.INSTANCE.getActionCoordinator().releaseInput(this, InputKey.FORWARD);
 			return;
 		}
 
-		if (!inAir.getValue() && !mc.player.onGround())
+		if (!inAir.getValue() && !mc.player.onGround()) {
+			resetInput();
 			return;
-
-		if (mc.player.onGround()) {
-			jumpedWhileHitting = false;
 		}
 
-		if (GLFW.glfwGetKey(mc.getWindow().handle(), GLFW.GLFW_KEY_SPACE) == 1 && !inAir.getValue()) {
+
+		if (((IKeyBinding) mc.options.keyJump).isActuallyPressed() && !inAir.getValue()) {
 			if (holdingForward || sprinting) {
-				mc.options.keyUp.setDown(true);
-				holdingForward = false;
-				sprinting = false;
+				resetInput();
 				return;
 			}
 		}
 
-		if (holdingForward && tapTimer.delay(1)) {
-			mc.options.keyUp.setDown(false);
+		if (holdingForward) {
 			sprintTimer.reset();
 			sprinting = true;
 			holdingForward = false;
 		}
 
+		if (sprinting && !sprintTimer.delay(currentDelay)) suppressForward();
 		if (sprinting && sprintTimer.delay(currentDelay)) {
-			mc.options.keyUp.setDown(true);
-			sprinting = false;
+			resetInput();
 			currentDelay = delay.getRandomValueInt();
 		}
 	}
 
 	@Override
-	public void onPacketSend(PacketSendEvent event) {
-		if (!(event.packet instanceof ServerboundInteractPacket packet))
-			return;
+	public void onEntityAttack(EntityAttackEvent event) {
+		if (mc.player == null || mc.options == null || mc.gui.screen() != null || !event.wasSprinting) return;
 
-		if (packet.hand() != null || packet.location() != null)
-			return;
-
-		if (GLFW.glfwGetKey(mc.getWindow().handle(), GLFW.GLFW_KEY_SPACE) == 1 && !inAir.getValue()) {
-			jumpedWhileHitting = true;
-		}
+		if (((IKeyBinding) mc.options.keyJump).isActuallyPressed() && !inAir.getValue()) return;
 
 		if (!inAir.getValue() && !mc.player.onGround())
 			return;
 
-		if (!jumpedWhileHitting && mc.options.keyUp.isDown() && mc.player.isSprinting()) {
+		if (mc.options.keyUp.isDown()) {
 			sprintTimer.reset();
 			holdingForward = true;
 		}
+	}
+
+	private void resetInput() {
+		if (Argon.INSTANCE != null && Argon.INSTANCE.getActionCoordinator() != null)
+			Argon.INSTANCE.getActionCoordinator().releaseInput(this, InputKey.FORWARD);
+		holdingForward = false;
+		sprinting = false;
+
+	}
+
+	private void suppressForward() {
+		Argon.INSTANCE.getActionCoordinator().requestInput(this, InputKey.FORWARD, false,
+				true, ActionPriorities.AUTOMATIC_COMBAT, ActionLifetime.TIMED, 2,
+				"AutoWTap release forward");
+	}
+
+	@Override
+	public void resetWorldState() {
+		resetInput();
 	}
 }

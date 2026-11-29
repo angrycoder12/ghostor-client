@@ -18,6 +18,7 @@ import net.minecraft.client.input.KeyEvent;
 import net.minecraft.network.chat.Component;
 
 public final class StringBox extends RenderableSetting {
+	private static final int MAX_VALUE_LENGTH = 4096;
     private final StringSetting setting;
     private Color currentAlpha;
 
@@ -56,6 +57,7 @@ public final class StringBox extends RenderableSetting {
             Argon.INSTANCE.clickGui.suspendForChildScreen();
             mc.gui.setScreen(new Screen(Component.empty()) {
                 private String content = setting.getValue();
+                private boolean returningToGhostor;
 
                 @Override
                 public void extractRenderState(GuiGraphicsExtractor context, int mouseX, int mouseY, float delta) {
@@ -93,19 +95,23 @@ public final class StringBox extends RenderableSetting {
 
                     if(keyCode == GLFW.GLFW_KEY_ESCAPE) {
                         setting.setValue(content.strip());
+                        returningToGhostor = true;
                         if (ClientState.hasActiveWorld()) {
                             Argon.INSTANCE.clickGui.resumeFromChildScreen();
                             mc.gui.setScreen(Argon.INSTANCE.clickGui);
                         } else {
-                            Argon.INSTANCE.clickGui.resumeFromChildScreen();
-                            Argon.INSTANCE.getModuleManager().getModule(ClickGUI.class).setEnabledStatus(false);
+							Argon.INSTANCE.clickGui.closeSuspendedChildScreen();
                             mc.gui.setScreen(null);
                         }
                         return true;
                     }
 
                     if(isPasteShortcut(keyInput)) {
-                        content += mc.keyboardHandler.getClipboard();
+						String clipboard = mc.keyboardHandler.getClipboard();
+						int remaining = MAX_VALUE_LENGTH - content.length();
+						if (remaining > 0 && !clipboard.isEmpty()) {
+							content += clipboard.substring(0, Math.min(remaining, clipboard.length()));
+						}
                         return true;
                     }
 
@@ -125,6 +131,17 @@ public final class StringBox extends RenderableSetting {
                 }
 
                 @Override
+                public void removed() {
+                    super.removed();
+                    if (returningToGhostor) return;
+
+                    // If a disconnect, server screen, or another screen replaces the
+                    // editor, it never receives Escape. Finish the suspended GUI
+                    // lifecycle here so Prevent Close's packet listener cannot leak.
+					Argon.INSTANCE.clickGui.closeSuspendedChildScreen();
+                }
+
+                @Override
                 public void extractBackground(GuiGraphicsExtractor context, int mouseX, int mouseY, float delta) {
                 }
 
@@ -134,7 +151,8 @@ public final class StringBox extends RenderableSetting {
                         return super.charTyped(charInput);
                     }
 
-                    content += charInput.codepointAsString();
+					String typed = charInput.codepointAsString();
+					if (content.length() + typed.length() <= MAX_VALUE_LENGTH) content += typed;
                     return true;
                 }
 

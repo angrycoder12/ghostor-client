@@ -13,8 +13,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.Optional;
 
-import static dev.lvstrng.argon.Argon.mc;
-
 @Mixin(ItemStack.class)
 public class ItemStackMixin {
 	@Inject(method = "getTooltipImage", at = @At("RETURN"), cancellable = true)
@@ -26,14 +24,11 @@ public class ItemStackMixin {
 
 	@Inject(method = "getPopTime", at = @At("HEAD"), cancellable = true)
 	private void removeBounceAnimation(CallbackInfoReturnable<Integer> cir) {
-		if (mc.player == null) return;
-
+		if (Argon.INSTANCE == null || Argon.INSTANCE.getModuleManager() == null) return;
 		NoBounce noBounce = Argon.INSTANCE.getModuleManager().getModule(NoBounce.class);
-		if (Argon.INSTANCE != null && mc.player != null && noBounce.isEnabled()) {
-			ItemStack mainHandStack = mc.player.getMainHandItem();
-			if (mainHandStack.is(Items.END_CRYSTAL)) {
-				cir.setReturnValue(0);
-			}
+		ItemStack queriedStack = (ItemStack) (Object) this;
+		if (noBounce != null && noBounce.isEnabled() && queriedStack.is(Items.END_CRYSTAL)) {
+			cir.setReturnValue(0);
 		}
 	}
 }

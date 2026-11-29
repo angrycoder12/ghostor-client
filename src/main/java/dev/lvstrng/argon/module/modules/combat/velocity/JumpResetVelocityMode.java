@@ -27,8 +27,11 @@ public final class JumpResetVelocityMode implements VelocityModeHandler {
 	}
 	@Override public void onTick() {
 		if (age < 0) return;
-		age++;
-		if (age < delay.getValueInt()) return;
+		if (Argon.INSTANCE.getModuleManager().getModule(dev.lvstrng.argon.module.modules.combat.AutoJumpReset.class).isEnabled()) {
+			age = -1;
+			return;
+		}
+		if (age++ < delay.getValueInt()) return;
 		if (age > 20 || Argon.mc.player.hurtTime == 0) { if (age > 5) age = -1; return; }
 		if (fallDamage || !Argon.mc.player.onGround() || !Argon.mc.player.isSprinting()) return;
 		if (Argon.mc.player.hurtTime >= 8 && (chance.getValue() >= 100.0D

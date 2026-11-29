@@ -1,5 +1,6 @@
 package dev.lvstrng.argon.module;
 
+import com.mojang.logging.LogUtils;
 import dev.lvstrng.argon.Argon;
 import dev.lvstrng.argon.event.events.ButtonListener;
 import dev.lvstrng.argon.module.modules.client.ClickGUI;
@@ -22,14 +23,20 @@ import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import org.slf4j.Logger;
 
 public final class ModuleManager implements ButtonListener {
+	private static final Logger LOGGER = LogUtils.getLogger();
 	private final List<Module> modules = new ArrayList<>();
 	private final Map<Category, List<Module>> modulesByCategory = new EnumMap<>(Category.class);
 
 	public ModuleManager() {
 		addModules();
 		addKeybinds();
+		// Append newer settings/actions after the legacy keybind. Old profiles
+		// address settings by numeric index, so constructor insertion corrupts
+		// every setting that follows it.
+		getModule(ClickGUI.class).addCustomFontSetting();
 		// Append this stateless GUI action after the legacy module keybind so old
 		// Friends profile setting indexes remain unchanged.
 		getModule(Friends.class).addManagerAction();
@@ -112,6 +119,28 @@ public final class ModuleManager implements ButtonListener {
 		add(new LegitSpeed());
 		add(new WaterBucket());
 		add(new AntiBot());
+		add(new TPAura());
+		add(new SoundLocator());
+		add(new NewChunks());
+		add(new StashFinder());
+		add(new ActivityFinder());
+		add(new Teams());
+		add(new KillAura());
+		add(new AutoArmor());
+		add(new MiddleClickFriend());
+		add(new FreeLook());
+		add(new Criticals());
+		add(new KeepSprint());
+		add(new Hitboxes());
+		add(new AutoAnchor());
+		add(new AutoObbyCrystal());
+		add(new PearlPrediction());
+		add(new AutoMace());
+		add(new InstantLunge());
+		add(new Refill());
+		add(new AnchorPearlCatch());
+		add(new PearlFollow());
+		add(new BreachSwap());
 	}
 
 	public List<Module> getEnabledModules() {
@@ -166,6 +195,22 @@ public final class ModuleManager implements ButtonListener {
 	public void add(Module module) {
 		modules.add(module);
 		invalidateCategoryIndex();
+	}
+
+	/** Gives every stateful module the same reliable world/session cleanup route. */
+	public void resetWorldState() {
+		if (Argon.INSTANCE != null && Argon.INSTANCE.getActionCoordinator() != null)
+			Argon.INSTANCE.getActionCoordinator().resetSession();
+		for (Module module : modules) {
+			if (!(module instanceof WorldStateResettable resettable)) continue;
+			try {
+				resettable.resetWorldState();
+			} catch (RuntimeException exception) {
+				// One faulty cleanup must not prevent packet queues, held inputs, and
+				// world-bound caches owned by the remaining modules from being reset.
+				LOGGER.error("Failed to reset world state for Ghostor module {}", module.getName(), exception);
+			}
+		}
 	}
 
 	@Override

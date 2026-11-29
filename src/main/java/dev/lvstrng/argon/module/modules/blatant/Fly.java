@@ -1,17 +1,22 @@
 package dev.lvstrng.argon.module.modules.blatant;
 
+import dev.lvstrng.argon.Argon;
 import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
+import dev.lvstrng.argon.utils.action.ActionCoordinator.MovementMode;
+import dev.lvstrng.argon.utils.action.ActionLifetime;
+import dev.lvstrng.argon.utils.action.ActionPriorities;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.world.phys.Vec3;
 
 /** Direct client flight with independent horizontal/vertical speeds. */
-public final class Fly extends Module implements TickListener {
+public final class Fly extends Module implements TickListener, WorldStateResettable {
 	private static Fly instance;
 
 	private final NumberSetting horizontalSpeed = new NumberSetting(
@@ -78,7 +83,15 @@ public final class Fly extends Module implements TickListener {
 			player.setNoGravity(previousNoGravity);
 			return;
 		}
+		Argon.INSTANCE.getActionCoordinator().requestMovement(this, MovementMode.EXCLUSIVE,
+				ActionPriorities.EXCLUSIVE_MOVEMENT, ActionLifetime.CURRENT_TICK, 1,
+				"Fly direct movement", this::applyFlight,
+				() -> player.setNoGravity(previousNoGravity));
+	}
 
+	private void applyFlight() {
+		LocalPlayer player = mc.player;
+		if (player == null) return;
 		player.setNoGravity(true);
 		player.fallDistance = 0.0;
 
@@ -108,6 +121,13 @@ public final class Fly extends Module implements TickListener {
 		}
 	}
 
+	@Override
+	public void resetWorldState() {
+		releasePlayer();
+		observedLevel = null;
+		antiKickTicks = 0;
+	}
+
 	private void capturePlayer(LocalPlayer player) {
 		if (player == null) return;
 		controlledPlayer = player;
@@ -117,10 +137,6 @@ public final class Fly extends Module implements TickListener {
 	private void releasePlayer() {
 		if (controlledPlayer != null) {
 			controlledPlayer.setNoGravity(previousNoGravity);
-			if (!previousNoGravity) {
-				Vec3 motion = controlledPlayer.getDeltaMovement();
-				controlledPlayer.setDeltaMovement(motion.x, 0.0, motion.z);
-			}
 		}
 		controlledPlayer = null;
 	}

@@ -14,6 +14,7 @@ import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.gui.ClickGui;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.modules.render.blockesp.BlockEspBlockData;
 import dev.lvstrng.argon.module.modules.render.blockesp.BlockEspChunk;
 import dev.lvstrng.argon.module.modules.render.blockesp.BlockEspEntry;
@@ -70,8 +71,14 @@ import net.minecraft.world.phys.Vec3;
  * Chunk-cached Block ESP with native Ghostor settings and per-block overrides.
  * Loaded chunks are scanned on one background worker and never by the render loop.
  */
-public final class BlockESP extends Module implements TickListener, GameRenderListener, PacketReceiveListener, ConfigStateProvider {
+public final class BlockESP extends Module implements TickListener, GameRenderListener, PacketReceiveListener,
+		ConfigStateProvider, WorldStateResettable {
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+	private static final int CACHE_OVERSCAN_MULTIPLIER = 4;
+	private static final int MAX_CACHED_BLOCKS = 16_384;
+	private static final int MAX_PENDING_BLOCK_UPDATES = 8_192;
+	private static final int RECENTER_DISTANCE = 8;
+	private static final int RECENTER_IDLE_TICKS = 10;
 	private static final Path CONFIG_PATH = FabricLoader.getInstance().getConfigDir()
 			.resolve("ghostor").resolve("block-esp.json");
 
@@ -90,16 +97,16 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 	private final Set<String> selectedBlocks = new HashSet<>();
 	private final Map<String, BlockEspBlockData> blockData = new HashMap<>();
 	private final Long2ObjectOpenHashMap<BlockEspChunk> chunks = new Long2ObjectOpenHashMap<>();
+	private final Map<Long, Integer> chunkUpdateVersions = new HashMap<>();
 	private final Queue<ChunkOperation> pendingChunkOperations = new ConcurrentLinkedQueue<>();
 	private final Queue<BlockPos> pendingBlockUpdates = new ConcurrentLinkedQueue<>();
+	private int pendingBlockUpdateCount;
 	private final LongOpenHashSet queuedChunks = new LongOpenHashSet();
+	private final LongOpenHashSet coveredChunks = new LongOpenHashSet();
 	private final Queue<ScanResult> scanResults = new ConcurrentLinkedQueue<>();
+	private final Queue<FullScanResult> fullScanResults = new ConcurrentLinkedQueue<>();
 	private final AtomicInteger scanGeneration = new AtomicInteger();
-	private final ExecutorService scanExecutor = Executors.newSingleThreadExecutor(runnable -> {
-		Thread thread = new Thread(runnable, "Ghostor Block ESP Scanner");
-		thread.setDaemon(true);
-		return thread;
-	});
+	private ExecutorService scanExecutor;
 	private final BlockEspBlockData globalRenderData = new BlockEspBlockData();
 
 	private List<BlockEspEntry> renderEntries = List.of();
@@ -113,6 +120,13 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 	private int observedMaxBlocks = -1;
 	private int observedRenderDistance = -1;
 	private BlockPos lastSortPosition;
+	private BlockPos lastCacheScanPosition;
+	private BlockPos lastObservedPlayerPosition;
+	private ChunkPos lastScanChunk;
+	private boolean cacheWasTrimmed;
+	private boolean rescanAfterCurrent;
+	private volatile boolean blockUpdatesOverflowed;
+	private int stationaryTicks;
 	private Future<?> activeFullScan;
 
 	public BlockESP() {
@@ -124,6 +138,7 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 
 	@Override
 	public void onEnable() {
+		ensureScanner();
 		eventManager.add(TickListener.class, this);
 		eventManager.add(GameRenderListener.class, this);
 		eventManager.add(PacketReceiveListener.class, this);
@@ -137,6 +152,7 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 		eventManager.remove(GameRenderListener.class, this);
 		eventManager.remove(PacketReceiveListener.class, this);
 		clearRuntimeCache();
+		shutdownScanner();
 		saveConfig();
 		super.onDisable();
 	}
@@ -152,6 +168,26 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 			cachedLevel = mc.level;
 			rescanRequested = true;
 		}
+		ChunkPos playerChunk = mc.player.chunkPosition();
+		if (lastScanChunk == null || !lastScanChunk.equals(playerChunk)) {
+			lastScanChunk = playerChunk;
+		}
+		BlockPos playerPos = mc.player.blockPosition();
+		if (lastObservedPlayerPosition == null || !playerPos.equals(lastObservedPlayerPosition)) {
+			lastObservedPlayerPosition = playerPos.immutable();
+			stationaryTicks = 0;
+		} else {
+			stationaryTicks++;
+		}
+		if (cacheWasTrimmed && lastCacheScanPosition != null
+				&& !playerPos.equals(lastCacheScanPosition)
+				&& (movedAtLeast(playerPos, lastCacheScanPosition, RECENTER_DISTANCE)
+				|| stationaryTicks >= RECENTER_IDLE_TICKS)) {
+			// Recenter after meaningful travel or shortly after movement stops. The 4x
+			// overflow keeps nearby ranking useful while walking; the debounce avoids
+			// saturating the scanner with a full restart for every crossed block.
+			requestCacheRefresh();
+		}
 
 		if (rescanRequested) {
 			clearChunkData();
@@ -160,15 +196,23 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 		}
 
 		drainChunkOperations();
+		drainFullScanResults();
 		drainScanResults();
 		drainBlockUpdates();
+		if (activeFullScan != null && activeFullScan.isDone()) {
+			activeFullScan = null;
+			if (rescanAfterCurrent) {
+				rescanAfterCurrent = false;
+				requestRescan();
+			}
+		}
 
 		int currentMax = maxBlocks.getValueInt();
 		int currentDistance = renderDistance.getValueInt();
-		BlockPos playerPos = mc.player.blockPosition();
 		if (currentMax != observedMaxBlocks || currentDistance != observedRenderDistance
 				|| lastSortPosition == null || !lastSortPosition.equals(playerPos)) {
-			if (observedMaxBlocks >= 0 && currentMax != observedMaxBlocks && blacklist) {
+			if (observedMaxBlocks >= 0 && (currentMax != observedMaxBlocks
+					|| currentDistance != observedRenderDistance)) {
 				requestRescan();
 			}
 			observedMaxBlocks = currentMax;
@@ -190,7 +234,7 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 		refreshGlobalRenderData();
 		for (BlockEspEntry entry : renderEntries) entry.render(this);
 
-		Vec3 start = mc.hitResult != null ? mc.hitResult.getLocation() : mc.gameRenderer.mainCamera().position();
+		Vec3 start = mc.gameRenderer.mainCamera().position();
 		for (BlockEspGroup group : renderGroups) {
 			BlockEspBlockData data = resolveData(group.block());
 			if (!data.tracer) continue;
@@ -206,9 +250,20 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 		} else if (event.packet instanceof ClientboundForgetLevelChunkPacket packet) {
 			pendingChunkOperations.add(new ChunkOperation(true, packet.pos().x(), packet.pos().z()));
 		} else if (event.packet instanceof ClientboundBlockUpdatePacket packet) {
-			pendingBlockUpdates.add(packet.getPos().immutable());
+			queueBlockUpdate(packet.getPos());
 		} else if (event.packet instanceof ClientboundSectionBlocksUpdatePacket packet) {
-			packet.runUpdates((pos, state) -> pendingBlockUpdates.add(pos.immutable()));
+			packet.runUpdates((pos, state) -> queueBlockUpdate(pos));
+		}
+	}
+
+	private void queueBlockUpdate(BlockPos pos) {
+		synchronized (pendingBlockUpdates) {
+			if (pendingBlockUpdateCount >= MAX_PENDING_BLOCK_UPDATES) {
+				blockUpdatesOverflowed = true;
+				return;
+			}
+			pendingBlockUpdates.add(pos.immutable());
+			pendingBlockUpdateCount++;
 		}
 	}
 
@@ -384,12 +439,20 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 
 	public static void onWorldChanged() {
 		BlockESP module = getInstance();
-		if (module != null) module.clearRuntimeCache();
+		if (module != null) module.resetWorldState();
+	}
+
+	@Override
+	public void resetWorldState() {
+		clearRuntimeCache();
 	}
 
 	public static void onClientClosing() {
 		BlockESP module = getInstance();
-		if (module != null) module.saveConfig();
+		if (module != null) {
+			module.saveConfig();
+			module.shutdownScanner();
+		}
 	}
 
 	private static BlockESP getInstance() {
@@ -407,29 +470,73 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 		renderCacheDirty = true;
 	}
 
+	private void requestCacheRefresh() {
+		if (rescanRequested) return;
+		if (activeFullScan != null && !activeFullScan.isDone()) {
+			rescanAfterCurrent = true;
+			return;
+		}
+		requestRescan();
+	}
+
 	private void startLoadedChunkScan() {
 		if (mc.player == null || mc.level == null) return;
-		ChunkPos center = mc.player.chunkPosition();
+		ensureScanner();
+		lastCacheScanPosition = mc.player.blockPosition().immutable();
+		cacheWasTrimmed = false;
+		Vec3 scanCenter = mc.player.position();
+		BlockPos scanBlockPos = mc.player.blockPosition().immutable();
+		double distance = renderDistance.getValue();
 		List<LevelChunk> loadedChunks = WorldUtils.getLoadedChunks()
-				.sorted(Comparator.comparingInt(chunk -> chunk.getPos().distanceSquared(center)))
+				.filter(chunk -> chunkWithinDistance(chunk.getPos(), scanCenter, distance))
+				.sorted(Comparator.comparingDouble(chunk ->
+						chunkHorizontalDistanceSq(chunk.getPos(), scanCenter)))
 				.toList();
 		int generation = scanGeneration.get();
 		Predicate<BlockState> filter = snapshotFilter();
 		int resultLimit = perChunkResultLimit();
-		for (LevelChunk chunk : loadedChunks) queuedChunks.add(chunk.getPos().pack());
 		activeFullScan = scanExecutor.submit(() -> {
+			Comparator<BlockEspEntry> nearestFirst = Comparator.comparingDouble(
+					entry -> entry.pos().distToCenterSqr(scanCenter));
+			PriorityQueue<BlockEspEntry> nearest = new PriorityQueue<>(resultLimit, nearestFirst.reversed());
 			for (LevelChunk chunk : loadedChunks) {
 				if (Thread.currentThread().isInterrupted() || generation != scanGeneration.get()) return;
-				BlockEspChunk scanned = BlockEspChunk.scan(chunk, filter, resultLimit);
-				scanResults.add(new ScanResult(generation, chunk.getPos().pack(), scanned));
+				if (nearest.size() >= resultLimit
+						&& chunkHorizontalDistanceSq(chunk.getPos(), scanCenter)
+						> nearest.peek().pos().distToCenterSqr(scanCenter)) break;
+				BlockEspChunk scanned = BlockEspChunk.scan(chunk, filter, resultLimit, scanCenter);
+				for (BlockEspEntry entry : scanned.entries().values()) {
+					if (nearest.size() < resultLimit) nearest.add(entry);
+					else if (nearestFirst.compare(entry, nearest.peek()) < 0) {
+						nearest.poll();
+						nearest.add(entry);
+					}
+				}
 			}
+			Long2ObjectOpenHashMap<BlockEspChunk> resultChunks = new Long2ObjectOpenHashMap<>();
+			for (BlockEspEntry entry : nearest) {
+				long key = ChunkPos.pack(entry.pos());
+				BlockEspChunk resultChunk = resultChunks.computeIfAbsent(key,
+						ignored -> new BlockEspChunk(new ChunkPos(
+								entry.pos().getX() >> 4, entry.pos().getZ() >> 4)));
+				resultChunk.put(entry.pos(), entry.state());
+			}
+			LongOpenHashSet covered = new LongOpenHashSet(loadedChunks.size());
+			for (LevelChunk chunk : loadedChunks) covered.add(chunk.getPos().pack());
+			fullScanResults.add(new FullScanResult(generation, resultChunks, covered,
+					nearest.size(), scanBlockPos, nearest.size() >= resultLimit));
 		});
 	}
 
 	private void scheduleChunkScan(long packedPos) {
-		if (mc.level == null || !queuedChunks.add(packedPos)) return;
+		if (mc.level == null) return;
 		int x = ChunkPos.getX(packedPos);
 		int z = ChunkPos.getZ(packedPos);
+		ChunkPos chunkPos = new ChunkPos(x, z);
+		if (mc.player != null && !chunkWithinDistance(
+				chunkPos, mc.player.position(), renderDistance.getValue())) return;
+		if (!queuedChunks.add(packedPos)) return;
+		ensureScanner();
 		if (!mc.level.hasChunk(x, z)) {
 			queuedChunks.remove(packedPos);
 			return;
@@ -438,10 +545,12 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 		int generation = scanGeneration.get();
 		Predicate<BlockState> filter = snapshotFilter();
 		int resultLimit = perChunkResultLimit();
+		Vec3 scanCenter = mc.player == null ? Vec3.ZERO : mc.player.position();
+		int updateVersion = chunkUpdateVersions.getOrDefault(packedPos, 0);
 		scanExecutor.execute(() -> {
 			if (generation != scanGeneration.get()) return;
-			BlockEspChunk scanned = BlockEspChunk.scan(chunk, filter, resultLimit);
-			scanResults.add(new ScanResult(generation, packedPos, scanned));
+			BlockEspChunk scanned = BlockEspChunk.scan(chunk, filter, resultLimit, scanCenter);
+			scanResults.add(new ScanResult(generation, packedPos, updateVersion, scanned));
 		});
 	}
 
@@ -454,24 +563,79 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 		}
 	}
 
+	private void drainFullScanResults() {
+		FullScanResult latest = null;
+		FullScanResult result;
+		while ((result = fullScanResults.poll()) != null) {
+			if (result.generation == scanGeneration.get()) latest = result;
+		}
+		if (latest == null || mc.level == null) return;
+		chunks.clear();
+		chunks.putAll(latest.chunks);
+		coveredChunks.clear();
+		coveredChunks.addAll(latest.coveredChunks);
+		entryCount = latest.entryCount;
+		lastCacheScanPosition = latest.scanCenter;
+		cacheWasTrimmed = latest.bounded;
+		pruneUnloadedChunks();
+		renderCacheDirty = true;
+	}
+
 	private void drainScanResults() {
+		boolean changed = false;
 		ScanResult result;
 		while ((result = scanResults.poll()) != null) {
 			if (result.generation != scanGeneration.get() || mc.level == null) continue;
 			queuedChunks.remove(result.key);
+			if (result.updateVersion != chunkUpdateVersions.getOrDefault(result.key, 0)) {
+				// A block packet was applied while this background snapshot was being
+				// built. Discard it rather than replacing the newer delta, then request
+				// a fresh bounded scan of the still-loaded chunk.
+				scheduleChunkScan(result.key);
+				continue;
+			}
 			int x = ChunkPos.getX(result.key);
 			int z = ChunkPos.getZ(result.key);
 			if (!mc.level.hasChunk(x, z)) continue;
 			BlockEspChunk old = chunks.put(result.key, result.chunk);
+			coveredChunks.add(result.key);
 			entryCount += result.chunk.size() - (old == null ? 0 : old.size());
+			// A full per-chunk result means there may be additional matching blocks
+			// behind the bounded result set. Treat it like a trimmed global cache so a
+			// later removal or recenter can refill the missing candidates.
+			if (result.chunk.size() >= perChunkResultLimit()) cacheWasTrimmed = true;
+			changed = true;
+		}
+		if (changed) {
+			trimGlobalCache(cacheEntryLimit());
 			renderCacheDirty = true;
 		}
 	}
 
 	private void drainBlockUpdates() {
+		// A full scan is an atomic snapshot. Keep later packet deltas queued until
+		// that snapshot is installed so the publication cannot overwrite a newer
+		// removal/change and leave a ghost entry behind.
+		if (activeFullScan != null && !activeFullScan.isDone()) return;
 		int budget = 2048;
-		BlockPos pos;
-		while (budget-- > 0 && (pos = pendingBlockUpdates.poll()) != null) updateBlock(pos);
+		while (budget-- > 0) {
+			BlockPos pos;
+			synchronized (pendingBlockUpdates) {
+				pos = pendingBlockUpdates.poll();
+				if (pos != null) pendingBlockUpdateCount--;
+			}
+			if (pos == null) break;
+			updateBlock(pos);
+		}
+		if (entryCount > cacheEntryLimit()) trimGlobalCache(cacheEntryLimit());
+		boolean refreshAfterOverflow = false;
+		synchronized (pendingBlockUpdates) {
+			if (blockUpdatesOverflowed && pendingBlockUpdates.isEmpty()) {
+				blockUpdatesOverflowed = false;
+				refreshAfterOverflow = true;
+			}
+		}
+		if (refreshAfterOverflow) requestCacheRefresh();
 	}
 
 	/**
@@ -480,16 +644,19 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 	 * the same loaded-chunk source as Storage ESP is eventually scanned.
 	 */
 	private void reconcileLoadedChunks() {
-		if (mc.level == null || mc.player == null) return;
+		if (mc.level == null || mc.player == null
+				|| activeFullScan != null && !activeFullScan.isDone()) return;
 		WorldUtils.getLoadedChunks().forEach(chunk -> {
 			long key = chunk.getPos().pack();
-			if (!chunks.containsKey(key) && !queuedChunks.contains(key)) scheduleChunkScan(key);
+			if (chunkWithinDistance(chunk.getPos(), mc.player.position(), renderDistance.getValue())
+					&& !coveredChunks.contains(key) && !queuedChunks.contains(key)) scheduleChunkScan(key);
 		});
 	}
 
 	private void updateBlock(BlockPos pos) {
 		if (mc.level == null || !mc.level.hasChunk(pos.getX() >> 4, pos.getZ() >> 4)) return;
 		long chunkKey = ChunkPos.pack(pos);
+		chunkUpdateVersions.merge(chunkKey, 1, Integer::sum);
 		BlockEspChunk chunk = chunks.get(chunkKey);
 		BlockState state = mc.level.getBlockState(pos);
 		boolean shouldTrack = !state.isAir() && matches(state.getBlock());
@@ -505,6 +672,9 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 			if (existing == null) entryCount++;
 		} else if (chunk.remove(pos)) {
 			entryCount--;
+			// Destructive trimming may have discarded the next valid candidate. A
+			// bounded asynchronous rescan restores it without scanning in render code.
+			if (cacheWasTrimmed) requestCacheRefresh();
 		}
 		renderCacheDirty = true;
 	}
@@ -512,18 +682,21 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 	private void pruneUnloadedChunks() {
 		if (mc.level == null) return;
 		List<Long> toRemove = new ArrayList<>();
-		for (long key : chunks.keySet()) {
+		for (long key : coveredChunks) {
 			if (!mc.level.hasChunk(ChunkPos.getX(key), ChunkPos.getZ(key))) toRemove.add(key);
 		}
 		toRemove.forEach(this::removeChunk);
 	}
 
 	private void removeChunk(long key) {
+		chunkUpdateVersions.remove(key);
 		BlockEspChunk removed = chunks.remove(key);
 		if (removed != null) {
 			entryCount -= removed.size();
 			renderCacheDirty = true;
+			if (cacheWasTrimmed) requestCacheRefresh();
 		}
+		coveredChunks.remove(key);
 		queuedChunks.remove(key);
 	}
 
@@ -591,8 +764,20 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 	}
 
 	private int perChunkResultLimit() {
-		if (!blacklist) return Integer.MAX_VALUE;
-		return Math.max(128, Math.min(1024, maxBlocks.getValueInt()));
+		return cacheEntryLimit();
+	}
+
+	private int cacheEntryLimit() {
+		long requested = (long) maxBlocks.getValueInt() * CACHE_OVERSCAN_MULTIPLIER;
+		return (int) Math.min(MAX_CACHED_BLOCKS, requested);
+	}
+
+	private static boolean movedAtLeast(BlockPos current, BlockPos origin, int distance) {
+		long dx = (long) current.getX() - origin.getX();
+		long dy = (long) current.getY() - origin.getY();
+		long dz = (long) current.getZ() - origin.getZ();
+		long threshold = (long) distance * distance;
+		return dx * dx + dy * dy + dz * dz >= threshold;
 	}
 
 	private void clearRuntimeCache() {
@@ -608,15 +793,85 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 			activeFullScan = null;
 		}
 		chunks.clear();
+		chunkUpdateVersions.clear();
 		pendingChunkOperations.clear();
-		pendingBlockUpdates.clear();
+		synchronized (pendingBlockUpdates) {
+			pendingBlockUpdates.clear();
+			pendingBlockUpdateCount = 0;
+			blockUpdatesOverflowed = false;
+		}
 		queuedChunks.clear();
+		coveredChunks.clear();
 		scanResults.clear();
+		fullScanResults.clear();
 		renderEntries = List.of();
 		renderGroups = List.of();
 		entryCount = 0;
 		renderCacheDirty = true;
 		lastSortPosition = null;
+		lastCacheScanPosition = null;
+		lastObservedPlayerPosition = null;
+		lastScanChunk = null;
+		cacheWasTrimmed = false;
+		rescanAfterCurrent = false;
+		stationaryTicks = 0;
+	}
+
+	private void trimGlobalCache(int limit) {
+		if (mc.player == null || entryCount <= limit) return;
+		cacheWasTrimmed = true;
+		lastCacheScanPosition = mc.player.blockPosition().immutable();
+		Vec3 center = mc.player.position();
+		Comparator<BlockEspEntry> nearestFirst = Comparator.comparingDouble(
+				entry -> entry.pos().distToCenterSqr(center));
+		PriorityQueue<BlockEspEntry> nearest = new PriorityQueue<>(limit, nearestFirst.reversed());
+		for (BlockEspChunk chunk : chunks.values()) {
+			for (BlockEspEntry entry : chunk.entries().values()) {
+				if (nearest.size() < limit) nearest.add(entry);
+				else if (nearestFirst.compare(entry, nearest.peek()) < 0) {
+					nearest.poll();
+					nearest.add(entry);
+				}
+			}
+		}
+		LongOpenHashSet retained = new LongOpenHashSet(limit);
+		for (BlockEspEntry entry : nearest) retained.add(entry.pos().asLong());
+		entryCount = 0;
+		for (BlockEspChunk chunk : chunks.values()) {
+			chunk.retainPositions(retained);
+			entryCount += chunk.size();
+		}
+	}
+
+	private void ensureScanner() {
+		if (scanExecutor != null && !scanExecutor.isShutdown()) return;
+		scanExecutor = Executors.newSingleThreadExecutor(runnable -> {
+			Thread thread = new Thread(runnable, "Ghostor Block ESP Scanner");
+			thread.setDaemon(true);
+			return thread;
+		});
+	}
+
+	private void shutdownScanner() {
+		if (scanExecutor == null) return;
+		scanExecutor.shutdownNow();
+		scanExecutor = null;
+	}
+
+	private static boolean chunkWithinDistance(ChunkPos chunk, Vec3 center, double distance) {
+		double closestX = Math.max(chunk.getMinBlockX(), Math.min(center.x, chunk.getMaxBlockX() + 1.0D));
+		double closestZ = Math.max(chunk.getMinBlockZ(), Math.min(center.z, chunk.getMaxBlockZ() + 1.0D));
+		double dx = center.x - closestX;
+		double dz = center.z - closestZ;
+		return dx * dx + dz * dz <= distance * distance;
+	}
+
+	private static double chunkHorizontalDistanceSq(ChunkPos chunk, Vec3 center) {
+		double closestX = Math.max(chunk.getMinBlockX(), Math.min(center.x, chunk.getMaxBlockX() + 1.0D));
+		double closestZ = Math.max(chunk.getMinBlockZ(), Math.min(center.z, chunk.getMaxBlockZ() + 1.0D));
+		double dx = center.x - closestX;
+		double dz = center.z - closestZ;
+		return dx * dx + dz * dz;
 	}
 
 	private void refreshGlobalRenderData() {
@@ -688,6 +943,10 @@ public final class BlockESP extends Module implements TickListener, GameRenderLi
 	private record ChunkOperation(boolean remove, int x, int z) {
 	}
 
-	private record ScanResult(int generation, long key, BlockEspChunk chunk) {
+	private record ScanResult(int generation, long key, int updateVersion, BlockEspChunk chunk) {
+	}
+
+	private record FullScanResult(int generation, Long2ObjectOpenHashMap<BlockEspChunk> chunks,
+			LongOpenHashSet coveredChunks, int entryCount, BlockPos scanCenter, boolean bounded) {
 	}
 }

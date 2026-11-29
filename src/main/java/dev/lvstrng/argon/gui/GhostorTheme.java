@@ -2,6 +2,7 @@ package dev.lvstrng.argon.gui;
 
 import dev.lvstrng.argon.utils.RenderUtils;
 import dev.lvstrng.argon.gui.theme.ThemeDefinition;
+import dev.lvstrng.argon.module.modules.client.ClickGUI;
 import java.awt.Color;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 
@@ -82,22 +83,39 @@ public final class GhostorTheme {
 	}
 
     public static void panel(GuiGraphicsExtractor context, double x, double y, double x2, double y2, Color color, double radius) {
-        RenderUtils.renderRoundedQuad(context, color, x, y, x2, y2, radius, 16);
+		double adjustedRadius = adjustedRadius(radius);
+		RenderUtils.renderRoundedQuad(context, color, x, y, x2, y2, adjustedRadius, 16);
     }
 
     public static void outline(GuiGraphicsExtractor context, double x, double y, double x2, double y2, Color color, double radius) {
-        RenderUtils.renderRoundedOutline(context, color, x, y, x2, y2, radius, radius, radius, radius, 1, 16);
+		double adjustedRadius = adjustedRadius(radius);
+		RenderUtils.renderRoundedOutline(context, color, x, y, x2, y2, adjustedRadius, adjustedRadius,
+				adjustedRadius, adjustedRadius, 1, 16);
     }
 
-    public static void glowOutline(GuiGraphicsExtractor context, double x, double y, double x2, double y2, double radius) {
+	public static void glowOutline(GuiGraphicsExtractor context, double x, double y, double x2, double y2, double radius) {
 		int outerAlpha = Math.round(24.0F * GLOW_INTENSITY / 70.0F);
 		int innerAlpha = Math.round(52.0F * GLOW_INTENSITY / 70.0F);
 		if (GLOW_INTENSITY <= 0) return;
+		radius = adjustedRadius(radius);
 		RenderUtils.renderRoundedOutline(context, withAlpha(ACCENT, Math.min(255, outerAlpha)), x - 3, y - 3, x2 + 3, y2 + 3,
                 radius + 3, radius + 3, radius + 3, radius + 3, 1, 16);
 		RenderUtils.renderRoundedOutline(context, withAlpha(ACCENT_SECONDARY, Math.min(255, innerAlpha)), x - 1, y - 1, x2 + 1, y2 + 1,
                 radius + 1, radius + 1, radius + 1, radius + 1, 1, 16);
     }
+
+	/** Applies the ClickGUI window-opacity setting without changing the established default theme opacity. */
+	public static Color windowColor(Color color) {
+		double defaultAlpha = ClickGUI.alphaWindow.getOriginalValue();
+		double scale = defaultAlpha <= 0.0D ? 1.0D : ClickGUI.alphaWindow.getValue() / defaultAlpha;
+		return new Color(color.getRed(), color.getGreen(), color.getBlue(),
+				clamp((int) Math.round(color.getAlpha() * scale)));
+	}
+
+	private static double adjustedRadius(double radius) {
+		double defaultRoundness = ClickGUI.roundQuads.getOriginalValue();
+		return defaultRoundness <= 0.0D ? radius : radius * ClickGUI.roundQuads.getValue() / defaultRoundness;
+	}
 
 	public static void resizeHandle(GuiGraphicsExtractor context, int right, int bottom, boolean highlighted) {
         Color color = highlighted ? ACCENT_HOVER : ACCENT_BORDER;

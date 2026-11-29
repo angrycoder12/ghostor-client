@@ -3,6 +3,7 @@ package dev.lvstrng.argon.module.modules.misc;
 import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.MinMaxSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
@@ -17,12 +18,15 @@ import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
 /** Moves chest contents through a human-like randomized nearest-slot path. */
-public final class ChestStealer extends Module implements TickListener {
+public final class ChestStealer extends Module implements TickListener, WorldStateResettable {
     private final MinMaxSetting firstDelay = new MinMaxSetting(
             EncryptedString.of("Open delay"), 0, 1000, 1, 250, 450);
     private final MinMaxSetting delay = new MinMaxSetting(
             EncryptedString.of("Delay"), 0, 1000, 1, 150, 250);
     private final BooleanSetting autoClose = new BooleanSetting(EncryptedString.of("Auto Close"), false);
+	private final BooleanSetting inventorySpaceCheck = new BooleanSetting(
+			EncryptedString.of("Inventory Space Check"), true)
+			.setDescription(EncryptedString.of("Skips chest stacks that cannot fit in your inventory"));
     private final MinMaxSetting closeDelay = new MinMaxSetting(
             EncryptedString.of("Close delay"), 0, 1000, 1, 150, 250);
 
@@ -33,7 +37,7 @@ public final class ChestStealer extends Module implements TickListener {
 
     public ChestStealer() {
         super(EncryptedString.of("ChestStealer"), EncryptedString.of("Automatically steals items from chests with delay"), -1, Category.MISC);
-        addSettings(firstDelay, delay, autoClose, closeDelay);
+        addSettings(firstDelay, delay, autoClose, closeDelay, inventorySpaceCheck);
     }
 
     @Override
@@ -48,6 +52,11 @@ public final class ChestStealer extends Module implements TickListener {
         eventManager.remove(TickListener.class, this);
         reset();
         super.onDisable();
+    }
+
+    @Override
+    public void resetWorldState() {
+        reset();
     }
 
     @Override
@@ -68,7 +77,8 @@ public final class ChestStealer extends Module implements TickListener {
             return;
         }
 
-        path.removeIf(slot -> slot >= menu.getRowCount() * 9 || menu.getSlot(slot).getItem().isEmpty());
+        path.removeIf(slot -> slot >= menu.getRowCount() * 9 || menu.getSlot(slot).getItem().isEmpty()
+				|| inventorySpaceCheck.getValue() && !canAccept(menu.getSlot(slot).getItem()));
         if (!path.isEmpty()) {
             closeAt = -1;
             if (now >= nextActionAt && mc.gameMode != null) {
@@ -79,7 +89,7 @@ public final class ChestStealer extends Module implements TickListener {
             return;
         }
 
-        if (!menu.getContainer().isEmpty()) {
+        if (hasTransferableItem(menu)) {
             if (now >= nextActionAt) {
                 generatePath(menu);
                 nextActionAt = now + randomDelay(delay);
@@ -103,7 +113,8 @@ public final class ChestStealer extends Module implements TickListener {
         List<Integer> remaining = new ArrayList<>();
         int chestSlots = menu.getRowCount() * 9;
         for (int slot = 0; slot < chestSlots; slot++) {
-            if (!menu.getSlot(slot).getItem().isEmpty()) {
+            if (!menu.getSlot(slot).getItem().isEmpty()
+					&& (!inventorySpaceCheck.getValue() || canAccept(menu.getSlot(slot).getItem()))) {
                 remaining.add(slot);
             }
         }
@@ -127,6 +138,25 @@ public final class ChestStealer extends Module implements TickListener {
     private static int distance(int first, int second) {
         return Math.abs(first % 9 - second % 9) + Math.abs(first / 9 - second / 9);
     }
+
+	private boolean hasTransferableItem(ChestMenu menu) {
+		int chestSlots = menu.getRowCount() * 9;
+		for (int slot = 0; slot < chestSlots; slot++) {
+			if (!menu.getSlot(slot).getItem().isEmpty()
+					&& (!inventorySpaceCheck.getValue() || canAccept(menu.getSlot(slot).getItem()))) return true;
+		}
+		return false;
+	}
+
+	private boolean canAccept(net.minecraft.world.item.ItemStack stack) {
+		for (int slot = 0; slot < 36; slot++) {
+			net.minecraft.world.item.ItemStack inventory = mc.player.getInventory().getItem(slot);
+			if (inventory.isEmpty()) return true;
+			if (net.minecraft.world.item.ItemStack.isSameItemSameComponents(inventory, stack)
+					&& inventory.getCount() < inventory.getMaxStackSize()) return true;
+		}
+		return false;
+	}
 
     private static long randomDelay(MinMaxSetting setting) {
         long min = setting.getMinLong();

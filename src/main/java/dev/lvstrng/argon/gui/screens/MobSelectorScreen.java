@@ -61,7 +61,8 @@ public final class MobSelectorScreen {
 	public void render(GuiGraphicsExtractor context, int mouseX, int mouseY, float delta) {
 		layout();
 		GhostorTheme.glowOutline(context, panelX, panelY, panelX + panelWidth, panelY + panelHeight, GhostorTheme.RADIUS);
-		GhostorTheme.panel(context, panelX, panelY, panelX + panelWidth, panelY + panelHeight, GhostorTheme.SURFACE_GLASS, GhostorTheme.RADIUS);
+		GhostorTheme.panel(context, panelX, panelY, panelX + panelWidth, panelY + panelHeight,
+				GhostorTheme.windowColor(GhostorTheme.SURFACE_GLASS), GhostorTheme.RADIUS);
 		GhostorTheme.outline(context, panelX, panelY, panelX + panelWidth, panelY + panelHeight, GhostorTheme.ACCENT_BORDER, GhostorTheme.RADIUS);
 		TextRenderer.drawString("Select Mobs", context, panelX + 20, panelY + 22, GhostorTheme.TEXT.getRGB());
 		TextRenderer.drawSmallString("Choose living entities to highlight", context, panelX + 20, panelY + 44, GhostorTheme.TEXT_MUTED.getRGB());

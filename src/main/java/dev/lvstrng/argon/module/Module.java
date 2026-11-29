@@ -128,15 +128,27 @@ public abstract class Module implements Serializable {
 		this.enabled = enabled;
 		if (enabled)
 			onEnable();
-		else onDisable();
-		ConfigManager.notifyChanged();
+		else {
+			if (Argon.INSTANCE != null && Argon.INSTANCE.getActionCoordinator() != null)
+				Argon.INSTANCE.getActionCoordinator().releaseAll(this);
+			onDisable();
+		}
+		if (persistEnabledState()) ConfigManager.notifyChanged();
 	}
 
 	public void setEnabledStatus(boolean enabled) {
 		if (enabled && clientDisabled) return;
 		if (this.enabled == enabled) return;
 		this.enabled = enabled;
-		ConfigManager.notifyChanged();
+		if (!enabled && Argon.INSTANCE != null && Argon.INSTANCE.getActionCoordinator() != null)
+			Argon.INSTANCE.getActionCoordinator().releaseAll(this);
+		if (persistEnabledState()) ConfigManager.notifyChanged();
+	}
+
+	/** Runtime-only modules can keep their settings persistent without dirtying a
+	 * config merely because their transient screen/action state changed. */
+	protected boolean persistEnabledState() {
+		return true;
 	}
 
 	private void invalidateModuleIndex() {

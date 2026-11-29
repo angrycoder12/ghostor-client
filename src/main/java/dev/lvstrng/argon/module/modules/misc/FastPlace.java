@@ -22,7 +22,6 @@ public final class FastPlace extends Module implements TickListener {
 	private final NumberSetting projectileDelay = new NumberSetting(
 			EncryptedString.of("Projectile Delay"), 0, 4, 2, 1)
 			.visibleWhen(separateProjectileDelay::getValue);
-	private boolean modifiedCooldown;
 
 	public FastPlace() {
 		super(EncryptedString.of("FastPlace"),
@@ -34,7 +33,6 @@ public final class FastPlace extends Module implements TickListener {
 
 	@Override
 	public void onEnable() {
-		modifiedCooldown = false;
 		eventManager.add(TickListener.class, this);
 		super.onEnable();
 	}
@@ -42,10 +40,6 @@ public final class FastPlace extends Module implements TickListener {
 	@Override
 	public void onDisable() {
 		eventManager.remove(TickListener.class, this);
-		if (modifiedCooldown) {
-			((MinecraftClientAccessor) mc).setItemUseCooldown(4);
-		}
-		modifiedCooldown = false;
 		super.onDisable();
 	}
 
@@ -73,9 +67,8 @@ public final class FastPlace extends Module implements TickListener {
 		}
 		MinecraftClientAccessor accessor = (MinecraftClientAccessor) mc;
 		int currentDelay = accessor.getItemUseCooldown();
-		if (requestedDelay == 0 || currentDelay == 4) {
+		if (currentDelay > requestedDelay) {
 			accessor.setItemUseCooldown(requestedDelay);
-			modifiedCooldown = true;
 		}
 	}
 }

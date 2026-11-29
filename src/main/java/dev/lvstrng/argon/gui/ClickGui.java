@@ -139,6 +139,12 @@ public final class ClickGui extends Screen {
         return selectedCategory;
     }
 
+	private int categoryRowHeight() {
+		int available = Math.max(0, panelHeight - 296);
+		int perCategory = available / Math.max(1, Category.values().length) - 4;
+		return Math.max(28, Math.min(GhostorTheme.ROW, perCategory));
+	}
+
 	public boolean isDraggingAlready() {
 		return mainBounds.isInteracting() || friendsBounds.isInteracting() || blockSelectorBounds.isInteracting()
 				|| mobSelectorBounds.isInteracting()
@@ -163,6 +169,21 @@ public final class ClickGui extends Screen {
     public void resumeFromChildScreen() {
         childScreenOpen = false;
     }
+
+	/**
+	 * Ends a suspended child editor without replacing whatever screen Minecraft is
+	 * currently opening. This is used when the editor is abandoned by a disconnect
+	 * or server screen, where the normal ClickGui.removed() cleanup was intentionally
+	 * deferred while the child was active.
+	 */
+	public void closeSuspendedChildScreen() {
+		if (!childScreenOpen) return;
+		childScreenOpen = false;
+		ClickGUI clickGUI = Argon.INSTANCE.getModuleManager().getModule(ClickGUI.class);
+		if (clickGUI != null && clickGUI.isEnabled()) clickGUI.setEnabled(false);
+		Argon.INSTANCE.previousScreen = null;
+		cleanupGuiState();
+	}
 
     public GuiBounds blockSelectorBounds() {
         return blockSelectorBounds;
@@ -585,7 +606,7 @@ public final class ClickGui extends Screen {
     private void renderShell(GuiGraphicsExtractor context, int mouseX, int mouseY) {
         GhostorTheme.glowOutline(context, panelX, panelY, panelX + panelWidth, panelY + panelHeight, GhostorTheme.RADIUS);
         GhostorTheme.panel(context, panelX, panelY, panelX + panelWidth, panelY + panelHeight,
-                GhostorTheme.SURFACE_GLASS, GhostorTheme.RADIUS);
+                GhostorTheme.windowColor(GhostorTheme.SURFACE_GLASS), GhostorTheme.RADIUS);
         GhostorTheme.outline(context, panelX, panelY, panelX + panelWidth, panelY + panelHeight,
                 GhostorTheme.BORDER, GhostorTheme.RADIUS);
         context.fill(panelX + panelWidth / 2 - 14, panelY - 2,
@@ -616,25 +637,29 @@ public final class ClickGui extends Screen {
         GhostorIcons.search(context, searchX + searchWidth - 27, searchY + 11,
                 searchFocused ? GhostorTheme.ACCENT_HOVER : GhostorTheme.TEXT_MUTED);
 
+		int categoryRow = categoryRowHeight();
+		int categoryGap = 4;
         int categoryY = panelY + 96;
         for (Category category : Category.values()) {
             boolean selected = category == selectedCategory;
             boolean categoryHovered = hovered(mouseX, mouseY, panelX + 20, categoryY,
-                    panelX + SIDEBAR_WIDTH - 20, categoryY + GhostorTheme.ROW);
+                    panelX + SIDEBAR_WIDTH - 20, categoryY + categoryRow);
             if (selected || categoryHovered) {
                 GhostorTheme.panel(context, panelX + 20, categoryY, panelX + SIDEBAR_WIDTH - 20,
-                        categoryY + GhostorTheme.ROW,
+                        categoryY + categoryRow,
                         selected ? GhostorTheme.ACCENT_SOFT : GhostorTheme.SURFACE_HOVER, 8);
             }
             if (selected) {
-                context.fill(panelX + 20, categoryY + 10, panelX + 23,
-                        categoryY + GhostorTheme.ROW - 10, GhostorTheme.ACCENT.getRGB());
+				int accentInset = Math.max(5, categoryRow / 4);
+                context.fill(panelX + 20, categoryY + accentInset, panelX + 23,
+                        categoryY + categoryRow - accentInset, GhostorTheme.ACCENT.getRGB());
             }
             Color iconColor = selected ? GhostorTheme.ACCENT_HOVER : GhostorTheme.TEXT_MUTED;
-            GhostorIcons.category(context, category, panelX + 34, categoryY + 14, iconColor);
-            TextRenderer.drawString(category.name, context, panelX + 62, categoryY + 15,
+			int contentY = categoryY + Math.max(5, (categoryRow - 16) / 2);
+            GhostorIcons.category(context, category, panelX + 34, contentY, iconColor);
+            TextRenderer.drawString(category.name, context, panelX + 62, contentY + 1,
                     (selected ? GhostorTheme.TEXT : GhostorTheme.TEXT_MUTED).getRGB());
-            categoryY += GhostorTheme.ROW + 8;
+			categoryY += categoryRow + categoryGap;
         }
 
         int dividerY = categoryY + 10;
@@ -893,15 +918,17 @@ public final class ClickGui extends Screen {
             return;
         }
 
+		int categoryRow = categoryRowHeight();
+		int categoryGap = 4;
         int categoryY = panelY + 96;
         for (Category category : Category.values()) {
             if (hovered(mouseX, mouseY, panelX + 20, categoryY,
-                    panelX + SIDEBAR_WIDTH - 20, categoryY + GhostorTheme.ROW)) {
+                    panelX + SIDEBAR_WIDTH - 20, categoryY + categoryRow)) {
                 selectedCategory = category;
                 searchFocused = false;
                 return;
             }
-            categoryY += GhostorTheme.ROW + 8;
+			categoryY += categoryRow + categoryGap;
         }
 
         if (hovered(mouseX, mouseY, panelX + 20, friendButtonY,
@@ -1042,8 +1069,9 @@ public final class ClickGui extends Screen {
 
     @Override
     public void onClose() {
-        Argon.INSTANCE.getModuleManager().getModule(ClickGUI.class).setEnabledStatus(false);
-        onGuiClose();
+		ClickGUI clickGUI = Argon.INSTANCE.getModuleManager().getModule(ClickGUI.class);
+		if (clickGUI != null && clickGUI.isEnabled()) clickGUI.setEnabled(false);
+		else onGuiClose();
     }
 
     @Override
@@ -1052,15 +1080,14 @@ public final class ClickGui extends Screen {
         if (childScreenOpen) {
             return;
         }
-        Argon.INSTANCE.getModuleManager().getModule(ClickGUI.class).setEnabledStatus(false);
+		ClickGUI clickGUI = Argon.INSTANCE.getModuleManager().getModule(ClickGUI.class);
+		if (clickGUI != null) clickGUI.onScreenRemoved();
         Argon.INSTANCE.previousScreen = null;
         cleanupGuiState();
     }
 
     public void onGuiClose() {
         Screen returnScreen = Argon.INSTANCE.previousScreen;
-        Argon.INSTANCE.previousScreen = null;
-        cleanupGuiState();
         mc.gui.setScreen(returnScreen);
     }
 
@@ -1070,14 +1097,17 @@ public final class ClickGui extends Screen {
             blockSelector = null;
         }
 		if (mobSelector != null) { mobSelector.onParentClosing(); mobSelector = null; }
-        mainBounds.endInteraction();
-        friendsBounds.endInteraction();
-        blockSelectorBounds.endInteraction();
-		mobSelectorBounds.endInteraction();
-		configBounds.endInteraction();
-		configFormBounds.endInteraction();
-		themesBounds.endInteraction();
-        saveLayout();
+        boolean layoutChanged = mainBounds.endInteraction();
+        layoutChanged |= friendsBounds.endInteraction();
+        layoutChanged |= blockSelectorBounds.endInteraction();
+		layoutChanged |= mobSelectorBounds.endInteraction();
+		layoutChanged |= configBounds.endInteraction();
+		layoutChanged |= configFormBounds.endInteraction();
+		layoutChanged |= themesBounds.endInteraction();
+        // Drag/resize completion paths already persist layout. Only save here when
+        // closing interrupted an active interaction; merely opening and closing the
+        // transient GUI must not dirty a manual-save profile.
+        if (layoutChanged) saveLayout();
         currentColor = null;
         friendsOpen = false;
 		configsOpen = false;

@@ -5,8 +5,8 @@
   "compatibilityLevel": "JAVA_25",
   "mixins": [
     "ClientConnectionMixin",
+    "ClientboundMoveEntityPacketAccessor",
     "ClientPacketListenerMixin",
-    "EndCrystalItemMixin",
     "ItemStackMixin",
     "LivingEntityAccessor",
     "WorldAccessor"
@@ -15,6 +15,8 @@
     "CameraMixin",
     "ClientBrandRetrieverMixin",
     "EntityRendererMixin",
+	"EntityTurnMixin",
+
 	"EntityMoveMixin",
     "ClientPlayerEntityMixin",
     "ClientPlayerInteractionManagerAccessor",
@@ -33,7 +35,8 @@
     "MinecraftClientMixin",
     "MouseMixin",
     "OtherClientPlayerEntityAccessor",
-    "PlayerReachMixin",
+	"PlayerAttackMixin",
+
     "PlayerSafeWalkMixin",
     "ScreenMixin",
     "TitleScreenMixin"

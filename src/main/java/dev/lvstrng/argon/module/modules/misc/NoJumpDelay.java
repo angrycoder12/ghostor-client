@@ -4,7 +4,6 @@ import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
 import dev.lvstrng.argon.utils.EncryptedString;
-import org.lwjgl.glfw.GLFW;
 
 public final class NoJumpDelay extends Module implements TickListener {
 	public NoJumpDelay() {
@@ -28,16 +27,17 @@ public final class NoJumpDelay extends Module implements TickListener {
 
 	@Override
 	public void onTick() {
+		if (mc.player == null || mc.level == null)
+			return;
 		if (mc.gui.screen() != null)
 			return;
 
 		if (!mc.player.onGround())
 			return;
 
-		if (GLFW.glfwGetKey(mc.getWindow().handle(), GLFW.GLFW_KEY_SPACE) != GLFW.GLFW_PRESS)
+		if (!mc.options.keyJump.isDown())
 			return;
 
-		mc.options.keyJump.setDown(false);
 		mc.player.jumpFromGround();
 	}
 }

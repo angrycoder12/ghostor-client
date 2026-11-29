@@ -1,32 +1,33 @@
 package dev.lvstrng.argon.module.modules.combat;
 
 import dev.lvstrng.argon.Argon;
-import dev.lvstrng.argon.event.events.AttackListener;
 import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
-import dev.lvstrng.argon.module.modules.client.Friends;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.MinMaxSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
-import dev.lvstrng.argon.utils.MouseSimulation;
 import dev.lvstrng.argon.utils.TimerUtils;
 import dev.lvstrng.argon.utils.WorldUtils;
-import net.minecraft.core.component.DataComponents;
-import net.minecraft.world.item.*;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.monster.zombie.Zombie;
 import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.item.ShieldItem;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 import org.lwjgl.glfw.GLFW;
+import dev.lvstrng.argon.utils.action.ActionCoordinator.UseMode;
+import dev.lvstrng.argon.utils.action.ActionLifetime;
+import dev.lvstrng.argon.utils.action.ActionPriorities;
+import dev.lvstrng.argon.utils.action.ActionType;
 
-public final class TriggerBot extends Module implements TickListener, AttackListener {
+/** Attacks the valid entity under the crosshair at a humanized interval. */
+public final class TriggerBot extends Module implements TickListener, WorldStateResettable {
 	private final BooleanSetting inScreen = new BooleanSetting(EncryptedString.of("Work In Screen"), false)
 			.setDescription(EncryptedString.of("Will trigger even if youre inside a screen"));
 	private final BooleanSetting whileUse = new BooleanSetting(EncryptedString.of("While Use"), false)
@@ -39,10 +40,6 @@ public final class TriggerBot extends Module implements TickListener, AttackList
 			.setDescription(EncryptedString.of("Delay for swords"));
 	private final MinMaxSetting axeDelay = new MinMaxSetting(EncryptedString.of("Axe Delay"), 0, 1000, 1, 780, 800)
 			.setDescription(EncryptedString.of("Delay for axes"));
-	/*private final NumberSetting swordDelay = new NumberSetting(EncryptedString.of("Sword Delay"), 0, 1000, 550, 1)
-			.setDescription(EncryptedString.of("Delay for swords"));*/
-	/*private final NumberSetting axeDelay = new NumberSetting(EncryptedString.of("Axe Delay"), 0, 1000, 800, 1)
-			.setDescription(EncryptedString.of("Delay for axes"));*/
 	private final BooleanSetting checkShield = new BooleanSetting(EncryptedString.of("Check Shield"), false)
 			.setDescription(EncryptedString.of("Checks if the player is blocking your hits with a shield (Recommended with Shield Disabler)"));
 	private final BooleanSetting onlyCritSword = new BooleanSetting(EncryptedString.of("Only Crit Sword"), false)
@@ -53,10 +50,6 @@ public final class TriggerBot extends Module implements TickListener, AttackList
 			.setDescription(EncryptedString.of("Whether to swing the hand or not"));
 	private final BooleanSetting whileAscend = new BooleanSetting(EncryptedString.of("While Ascending"), false)
 			.setDescription(EncryptedString.of("Wont hit if you're ascending from a jump, only if on ground or falling"));
-	private final BooleanSetting clickSimulation = new BooleanSetting(EncryptedString.of("Click Simulation"), false)
-			.setDescription(EncryptedString.of("Makes the CPS hud think you're legit"));
-	private final BooleanSetting strayBypass = new BooleanSetting(EncryptedString.of("Stray Bypass"), false)
-			.setDescription(EncryptedString.of("Bypasses stray's Anti-TriggerBot"));
 	private final BooleanSetting allEntities = new BooleanSetting(EncryptedString.of("All Entities"), false)
 			.setDescription(EncryptedString.of("Will attack all entities"));
 	private final BooleanSetting useShield = new BooleanSetting(EncryptedString.of("Use Shield"), false)
@@ -66,192 +59,185 @@ public final class TriggerBot extends Module implements TickListener, AttackList
 			.setDescription(EncryptedString.of("Hits the player that was recently attacked, good for FFA"));
 	private final TimerUtils timer = new TimerUtils();
 
-	private int currentSwordDelay, currentAxeDelay;
+	private int currentSwordDelay;
+	private int currentAxeDelay;
+	private boolean ownsShieldUse;
+	private boolean shieldCycleSpent;
+	private long shieldReleaseAt;
 
 	public TriggerBot() {
-		super(EncryptedString.of("Trigger Bot"),
-				EncryptedString.of("Automatically hits players for you"),
-				-1,
-				Category.COMBAT);
-		addSettings(inScreen, whileUse, onLeftClick, allItems, swordDelay, axeDelay, checkShield, whileAscend, sticky, onlyCritSword, onlyCritAxe, swing, clickSimulation, strayBypass, allEntities, useShield, shieldTime);
+		super(EncryptedString.of("Trigger Bot"), EncryptedString.of("Automatically hits players for you"), -1, Category.COMBAT);
+		addSettings(inScreen, whileUse, onLeftClick, allItems, swordDelay, axeDelay, checkShield,
+				whileAscend, sticky, onlyCritSword, onlyCritAxe, swing, allEntities,
+				useShield, shieldTime);
 	}
 
 	@Override
 	public void onEnable() {
 		currentSwordDelay = swordDelay.getRandomValueInt();
 		currentAxeDelay = axeDelay.getRandomValueInt();
-
+		ownsShieldUse = false;
+		shieldCycleSpent = false;
+		shieldReleaseAt = 0L;
+		timer.reset();
 		eventManager.add(TickListener.class, this);
-		eventManager.add(AttackListener.class, this);
 		super.onEnable();
 	}
 
 	@Override
 	public void onDisable() {
 		eventManager.remove(TickListener.class, this);
-		eventManager.remove(AttackListener.class, this);
+		resetShieldCycle();
 		super.onDisable();
 	}
 
-	@SuppressWarnings("all")
 	@Override
 	public void onTick() {
-		try {
-			if (mc.player == null || mc.level == null)
-				return;
+		if (mc.player == null || mc.level == null || mc.gameMode == null || !mc.player.isAlive() || mc.player.isSpectator()) {
+			resetShieldCycle();
+			return;
+		}
 
-			if (!inScreen.getValue() && mc.gui.screen() != null)
-				return;
+		if ((!inScreen.getValue() && mc.gui.screen() != null)
+				|| (onLeftClick.getValue() && !((dev.lvstrng.argon.imixin.IKeyBinding) mc.options.keyAttack).isActuallyPressed())) {
+			resetShieldCycle();
+			return;
+		}
 
-			if(Argon.INSTANCE.getModuleManager().getModule(Friends.class).antiAttack.getValue() && Argon.INSTANCE.getFriendManager().isAimingOverFriend())
-				return;
+		// A shield use started by this module is not a user's competing item action.
+		if (mc.player.isUsingItem() && !ownsShieldUse && !whileUse.getValue()) {
+			resetShieldCycle();
+			return;
+		}
 
-			ItemStack mainHandStack = mc.player.getMainHandItem();
-			Item item = mainHandStack.getItem();
-			HitResult aimHitResult = getAimHitResult();
+		if (!whileAscend.getValue() && !mc.player.onGround()
+				&& (mc.player.getDeltaMovement().y > 0.0D || mc.player.fallDistance <= 0.0F)) {
+			resetShieldCycle();
+			return;
+		}
 
-			if (onLeftClick.getValue() && GLFW.glfwGetMouseButton(mc.getWindow().handle(), GLFW.GLFW_MOUSE_BUTTON_LEFT) != GLFW.GLFW_PRESS)
-				return;
+		HitResult aimHitResult = getAimHitResult();
+		if (!(aimHitResult instanceof EntityHitResult hit)) {
+			resetShieldCycle();
+			return;
+		}
 
-			if (((mc.player.getOffhandItem().getItem().components().has(DataComponents.FOOD) || mc.player.getOffhandItem().getItem() instanceof ShieldItem) && GLFW.glfwGetMouseButton(mc.getWindow().handle(), GLFW.GLFW_MOUSE_BUTTON_RIGHT) == GLFW.GLFW_PRESS) && !whileUse.getValue())
-				return;
-			
-			if (!whileAscend.getValue() && ((!mc.player.onGround() && mc.player.getDeltaMovement().y > 0) || (!mc.player.onGround() && mc.player.fallDistance <= 0.0F)))
-				return;
+		Entity entity = hit.getEntity();
+		if (!isValidTarget(entity) || (sticky.getValue() && entity != mc.player.getLastHurtMob())) {
+			resetShieldCycle();
+			return;
+		}
 
-			if (!allItems.getValue()) {
-				if (WorldUtils.isSword(mainHandStack)) {
-					if (aimHitResult instanceof EntityHitResult hit) {
-						Entity entity = hit.getEntity();
+		if (entity instanceof Player player && checkShield.getValue() && player.isBlocking()
+				&& !WorldUtils.isShieldFacingAway(player)) {
+			resetShieldCycle();
+			return;
+		}
 
-						assert mc.player.getLastHurtMob() != null;
-						if (sticky.getValue() && entity != mc.player.getLastHurtMob())
-							return;
+		ItemStack mainHandStack = mc.player.getMainHandItem();
+		boolean sword = WorldUtils.isSword(mainHandStack);
+		boolean axe = WorldUtils.isAxe(mainHandStack);
+		if (!allItems.getValue() && !sword && !axe) {
+			resetShieldCycle();
+			return;
+		}
 
-						if (isValidTarget(entity)) {
+		boolean requireCrit = axe && onlyCritAxe.getValue() || sword && onlyCritSword.getValue();
+		if (requireCrit && !WorldUtils.isCrit(mc.player, entity)) {
+			stopOwnedShield();
+			return;
+		}
 
-							if (entity instanceof Player player) {
-								if (checkShield.getValue() && player.isBlocking() && !WorldUtils.isShieldFacingAway(player))
-									return;
-							}
+		int attackDelay = axe && !allItems.getValue() ? currentAxeDelay : currentSwordDelay;
+		if (!timer.delay(attackDelay) || mc.player.getAttackStrengthScale(0.0F) < 0.9F) {
+			updateShieldUse();
+			return;
+		}
 
-							if (onlyCritSword.getValue() && mc.player.fallDistance <= 0.0F)
-								return;
+		Entity requestedTarget = entity;
+		boolean axeAttack = axe && !allItems.getValue();
+		Argon.INSTANCE.getActionCoordinator().requestAttack(this, requestedTarget,
+				ActionPriorities.AUTOMATIC_COMBAT, "TriggerBot crosshair attack", false, false,
+				() -> mc.player.getMainHandItem() == mainHandStack && mc.player.getAttackStrengthScale(0) >= 0.9F
+						&& (!requireCrit || WorldUtils.isCrit(mc.player, requestedTarget))
+						&& isValidTarget(requestedTarget) && getAimHitResult() instanceof EntityHitResult current
+						&& current.getEntity() == requestedTarget,
+				() -> {
+					stopOwnedShield();
+					if (!WorldUtils.hitEntity(requestedTarget, swing.getValue())) return;
+					if (axeAttack) currentAxeDelay = axeDelay.getRandomValueInt();
+					else currentSwordDelay = swordDelay.getRandomValueInt();
+					timer.reset();
+					shieldCycleSpent = false;
+				});
+	}
 
-							if (timer.delay(currentSwordDelay)) {
-								if (useShield.getValue()) {
-									if (mc.player.getOffhandItem().getItem() == Items.SHIELD && mc.player.isBlocking())
-										MouseSimulation.mouseRelease(GLFW.GLFW_MOUSE_BUTTON_RIGHT);
-								}
+	private void updateShieldUse() {
+		if (!useShield.getValue() || mc.player.getOffhandItem().getItem() != Items.SHIELD) {
+			resetShieldCycle();
+			return;
+		}
 
-								WorldUtils.hitEntity(entity, swing.getValue());
-
-								if (clickSimulation.getValue())
-									MouseSimulation.mouseClick(GLFW.GLFW_MOUSE_BUTTON_LEFT);
-
-								currentSwordDelay = swordDelay.getRandomValueInt();
-								timer.reset();
-							} else {
-								if (useShield.getValue()) {
-									if (mc.player.getOffhandItem().getItem() == Items.SHIELD) {
-										int useFor = shieldTime.getValueInt();
-										MouseSimulation.mouseClick(GLFW.GLFW_MOUSE_BUTTON_RIGHT, useFor);
-									}
-								}
-							}
-						}
-					}
-				} else if (WorldUtils.isAxe(mainHandStack)) {
-					if (aimHitResult instanceof EntityHitResult hit) {
-						Entity entity = hit.getEntity();
-
-						if (isValidTarget(entity)) {
-							if (entity instanceof Player player) {
-								if (checkShield.getValue() && player.isBlocking() && !WorldUtils.isShieldFacingAway(player))
-									return;
-							}
-
-							if (onlyCritAxe.getValue() && mc.player.fallDistance <= 0.0F)
-								return;
-
-							if (timer.delay(currentAxeDelay)) {
-								WorldUtils.hitEntity(entity, swing.getValue());
-
-								if (clickSimulation.getValue())
-									MouseSimulation.mouseClick(GLFW.GLFW_MOUSE_BUTTON_LEFT);
-
-								currentAxeDelay = axeDelay.getRandomValueInt();
-								timer.reset();
-							} else {
-								if (useShield.getValue()) {
-									if (mc.player.getOffhandItem().getItem() == Items.SHIELD) {
-										int useFor = shieldTime.getValueInt();
-										MouseSimulation.mouseClick(GLFW.GLFW_MOUSE_BUTTON_RIGHT, useFor);
-									}
-								}
-							}
-						}
-					}
-				}
+		long now = timer.getCurrentMS();
+		if (ownsShieldUse) {
+			if (!mc.player.isUsingItem() || mc.player.getUsedItemHand() != InteractionHand.OFF_HAND) {
+				ownsShieldUse = false;
+			} else if (now >= shieldReleaseAt) {
+				stopOwnedShield();
 			} else {
-				if (aimHitResult instanceof EntityHitResult entityHit && aimHitResult.getType() == HitResult.Type.ENTITY) {
-					Entity entity = entityHit.getEntity();
-
-					assert mc.player.getLastHurtMob() != null;
-					if (sticky.getValue() && entity != mc.player.getLastHurtMob())
-						return;
-
-					if (isValidTarget(entity)) {
-						if (entity instanceof Player player) {
-							if (checkShield.getValue() && player.isBlocking() && !WorldUtils.isShieldFacingAway(player))
-								return;
-						}
-
-						if (onlyCritSword.getValue() && mc.player.fallDistance <= 0.0F)
-							return;
-
-						if (timer.delay(currentSwordDelay)) {
-							WorldUtils.hitEntity(entity, swing.getValue());
-
-							if (clickSimulation.getValue())
-								MouseSimulation.mouseClick(GLFW.GLFW_MOUSE_BUTTON_LEFT);
-
-							currentSwordDelay = swordDelay.getRandomValueInt();
-							timer.reset();
-						} else {
-							if (useShield.getValue()) {
-								if (mc.player.getOffhandItem().getItem() == Items.SHIELD) {
-									int useFor = shieldTime.getValueInt();
-									MouseSimulation.mouseClick(GLFW.GLFW_MOUSE_BUTTON_RIGHT, useFor);
-								}
-							}
-						}
-					}
-				}
+				requestShieldUse(now);
 			}
-		} catch (Exception ignored) {}
+			return;
+		}
+
+		if (shieldCycleSpent || mc.player.isUsingItem())
+			return;
+
+		requestShieldUse(now);
+	}
+
+	private void requestShieldUse(long now) {
+		Argon.INSTANCE.getActionCoordinator().requestUse(this, InteractionHand.OFF_HAND,
+				UseMode.HOLD, ActionPriorities.AUTOMATIC_COMBAT, ActionLifetime.TIMED, 2,
+				"TriggerBot timed shield", false, false, () -> {
+					if (mc.player.isUsingItem() && mc.player.getUsedItemHand() == InteractionHand.OFF_HAND)
+						return true;
+					InteractionResult result = mc.gameMode.useItem(mc.player, InteractionHand.OFF_HAND);
+					shieldCycleSpent = true;
+					if (result.consumesAction()) {
+						ownsShieldUse = true;
+						shieldReleaseAt = now + shieldTime.getValueInt();
+					}
+					return result.consumesAction();
+				});
+	}
+
+	private void stopOwnedShield() {
+		if (Argon.INSTANCE != null && Argon.INSTANCE.getActionCoordinator() != null)
+			Argon.INSTANCE.getActionCoordinator().release(this, ActionType.USE);
+		ownsShieldUse = false;
+		shieldReleaseAt = 0L;
+	}
+
+	private void resetShieldCycle() {
+		stopOwnedShield();
+		shieldCycleSpent = false;
+	}
+
+	@Override
+	public void resetWorldState() {
+		resetShieldCycle();
+		timer.reset();
 	}
 
 	private boolean isValidTarget(Entity entity) {
 		if (entity instanceof Player player)
-			return WorldUtils.isValidCombatPlayer(player);
+			return WorldUtils.isValidCombatAttackTarget(player);
 
-		return (strayBypass.getValue() && entity instanceof Zombie)
-				|| (allEntities.getValue() && entity != null && entity.isAlive() && !entity.isRemoved());
+		return allEntities.getValue() && entity != null && entity.isAlive() && !entity.isRemoved();
 	}
 
 	private HitResult getAimHitResult() {
-		Backtrack backtrack = Argon.INSTANCE.getModuleManager().getModule(Backtrack.class);
-		if (backtrack != null && backtrack.isTracking() && mc.player != null) {
-			HitResult result = WorldUtils.getHitResult(mc.player.entityInteractionRange());
-			if (result != null) return result;
-		}
-		return mc.hitResult;
-	}
-
-	@Override
-	public void onAttack(AttackEvent event) {
-		if (GLFW.glfwGetMouseButton(mc.getWindow().handle(), GLFW.GLFW_MOUSE_BUTTON_LEFT) != GLFW.GLFW_PRESS)
-			event.cancel();
+		return WorldUtils.getHitResult(mc.player.entityInteractionRange());
 	}
 }

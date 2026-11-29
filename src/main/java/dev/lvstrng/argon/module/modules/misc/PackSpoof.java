@@ -15,7 +15,7 @@ public class PackSpoof extends Module implements PacketReceiveListener {
 
     @Override
     public void onEnable() {
-        eventManager.add(PacketReceiveListener.class, this);
+		eventManager.add(PacketReceiveListener.class, this, 1100);
         super.onEnable();
     }
 
@@ -27,13 +27,13 @@ public class PackSpoof extends Module implements PacketReceiveListener {
 
     @Override
     public void onPacketReceive(PacketReceiveEvent event) {
-        if(mc.getConnection() != null) {
+		if(!event.isCancelled() && mc.getConnection() != null) {
             Packet<?> packet = event.packet;
-            if (packet instanceof ClientboundResourcePackPushPacket) {
+            if (packet instanceof ClientboundResourcePackPushPacket request) {
                 event.cancel();
 
-                mc.getConnection().send(new ServerboundResourcePackPacket(mc.player.getUUID(), ServerboundResourcePackPacket.Action.ACCEPTED));
-                mc.getConnection().send(new ServerboundResourcePackPacket(mc.player.getUUID(), ServerboundResourcePackPacket.Action.SUCCESSFULLY_LOADED));
+                mc.getConnection().send(new ServerboundResourcePackPacket(request.id(), ServerboundResourcePackPacket.Action.ACCEPTED));
+                mc.getConnection().send(new ServerboundResourcePackPacket(request.id(), ServerboundResourcePackPacket.Action.SUCCESSFULLY_LOADED));
             }
         }
     }

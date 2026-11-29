@@ -1,16 +1,23 @@
 package dev.lvstrng.argon.module.modules.blatant;
 
 import dev.lvstrng.argon.Argon;
+import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
+import dev.lvstrng.argon.module.modules.misc.Freecam;
 import dev.lvstrng.argon.utils.EncryptedString;
+import dev.lvstrng.argon.utils.action.ActionCoordinator.MovementMode;
+import dev.lvstrng.argon.utils.action.ActionLifetime;
+import dev.lvstrng.argon.utils.action.ActionPriorities;
+import dev.lvstrng.argon.utils.action.ActionType;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.phys.Vec3;
 
 /** Crow's move-input speed adjustment, applied at Entity.moveRelative timing. */
-public final class LegitSpeed extends Module {
+public final class LegitSpeed extends Module implements TickListener, WorldStateResettable {
 	private final BooleanSetting boost = new BooleanSetting(EncryptedString.of("Boost"), true);
 	private final NumberSetting speed = new NumberSetting(
 			EncryptedString.of("Speed"), 1.0D, 1.4D, 1.12D, 0.01D);
@@ -26,6 +33,32 @@ public final class LegitSpeed extends Module {
 		addSettings(boost, speed, fastFall, legitStrafe, hypixel);
 	}
 
+	@Override
+	public void onEnable() {
+		eventManager.add(TickListener.class, this);
+		super.onEnable();
+	}
+
+	@Override
+	public void onDisable() {
+		eventManager.remove(TickListener.class, this);
+		Argon.INSTANCE.getActionCoordinator().release(this, ActionType.MOVEMENT);
+		super.onDisable();
+	}
+
+	@Override
+	public void resetWorldState() {
+		Argon.INSTANCE.getActionCoordinator().release(this, ActionType.MOVEMENT);
+	}
+
+	@Override
+	public void onTick() {
+		if (mc.player == null || mc.level == null || mc.gui.screen() != null) return;
+		Argon.INSTANCE.getActionCoordinator().requestMovement(this, MovementMode.EXCLUSIVE,
+				ActionPriorities.MOVEMENT_ASSIST, ActionLifetime.CURRENT_TICK, 1,
+				"LegitSpeed moveRelative acceleration", () -> {}, null);
+	}
+
 	/**
 	 * Replaces vanilla's local-player moveRelative calculation only while this module is active.
 	 * Returning false leaves vanilla completely untouched.
@@ -37,6 +70,10 @@ public final class LegitSpeed extends Module {
 		}
 		LegitSpeed module = Argon.INSTANCE.getModuleManager().getModule(LegitSpeed.class);
 		if (module == null || !module.isEnabled() || module.isClientDisabled()) return false;
+		// Movement writers have an explicit priority: Freecam/Fly, then Speed, then LegitSpeed.
+		Freecam freecam = Argon.INSTANCE.getModuleManager().getModule(Freecam.class);
+		if (freecam != null && freecam.isEnabled()
+				|| !Argon.INSTANCE.getActionCoordinator().isOwner(module, ActionType.MOVEMENT)) return false;
 
 		if (module.fastFall.getValue() && entity.fallDistance > 1.5F) {
 			Vec3 velocity = entity.getDeltaMovement();

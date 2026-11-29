@@ -11,7 +11,6 @@ import dev.lvstrng.argon.module.setting.ModeSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
 import dev.lvstrng.argon.utils.ClientState;
-import net.minecraft.client.gui.screens.inventory.InventoryScreen;
 import net.minecraft.network.protocol.game.ClientboundOpenScreenPacket;
 import org.lwjgl.glfw.GLFW;
 
@@ -41,6 +40,9 @@ public final class ClickGUI extends Module implements PacketReceiveListener {
 	public enum AnimationMode {
 		Normal, Positive, Off;
 	}
+	private boolean packetListenerRegistered;
+	private boolean screenRemovalInProgress;
+	private boolean customFontSettingAdded;
 
 	public ClickGUI() {
 		super(EncryptedString.of("Ghostor"),
@@ -48,7 +50,19 @@ public final class ClickGUI extends Module implements PacketReceiveListener {
 				GLFW.GLFW_KEY_RIGHT_SHIFT,
 				Category.CLIENT);
 
-		addSettings(red, green, blue, alphaWindow, breathing, rainbow, background, preventClose, roundQuads, animationMode, antiAliasing);
+		addSettings(red, green, blue, alphaWindow, breathing, rainbow, background,
+				preventClose, roundQuads, animationMode, antiAliasing);
+	}
+
+	/**
+	 * Appends this newer setting after the legacy keybind has been registered.
+	 * Legacy profiles address settings by list index, so inserting it in the
+	 * constructor would shift every older ClickGUI setting and its keybind.
+	 */
+	public void addCustomFontSetting() {
+		if (customFontSettingAdded) return;
+		addSetting(customFont);
+		customFontSettingAdded = true;
 	}
 
 	@Override
@@ -57,13 +71,15 @@ public final class ClickGUI extends Module implements PacketReceiveListener {
 			setEnabledStatus(false);
 			return;
 		}
-		eventManager.add(PacketReceiveListener.class, this);
+		if (!packetListenerRegistered) {
+			eventManager.add(PacketReceiveListener.class, this);
+			packetListenerRegistered = true;
+		}
 		Argon.INSTANCE.previousScreen = mc.gui.screen();
+		Argon.INSTANCE.guiInitialized = true;
 
 		if (Argon.INSTANCE.clickGui != null) {
 			mc.gui.setScreen(Argon.INSTANCE.clickGui);
-		} else if (mc.gui.screen() instanceof InventoryScreen) {
-			Argon.INSTANCE.guiInitialized = true;
 		}
 
 		super.onEnable();
@@ -71,15 +87,33 @@ public final class ClickGUI extends Module implements PacketReceiveListener {
 
 	@Override
 	public void onDisable() {
-		eventManager.remove(PacketReceiveListener.class, this);
+		if (packetListenerRegistered) {
+			eventManager.remove(PacketReceiveListener.class, this);
+			packetListenerRegistered = false;
+		}
+		Argon.INSTANCE.guiInitialized = false;
 
-		if (mc.gui.screen() instanceof ClickGui) {
+		if (!screenRemovalInProgress && mc.gui.screen() instanceof ClickGui) {
 			Argon.INSTANCE.clickGui.onGuiClose();
-		} else if (mc.gui.screen() instanceof InventoryScreen) {
-			Argon.INSTANCE.guiInitialized = false;
 		}
 
 		super.onDisable();
+	}
+
+	public void onScreenRemoved() {
+		Argon.INSTANCE.guiInitialized = false;
+		if (!isEnabled()) return;
+		screenRemovalInProgress = true;
+		try {
+			setEnabled(false);
+		} finally {
+			screenRemovalInProgress = false;
+		}
+	}
+
+	@Override
+	protected boolean persistEnabledState() {
+		return false;
 	}
 
 

@@ -43,7 +43,13 @@ public final class ModifyVelocityMode implements VelocityModeHandler {
 		if (incoming == null) return;
 		if (horizontal.getValue() == 0.0D && vertical.getValue() == 0.0D
 				&& preserveHorizontal.getValue() == 0.0D && preserveVertical.getValue() == 0.0D) {
-			event.cancel();
+			// Cancelling an explosion packet outright also removes its sound,
+			// particles and block effects. Replay an otherwise-identical packet
+			// with zero player knockback; entity-motion packets can simply vanish.
+			if (event.packet instanceof ClientboundExplodePacket) {
+				var modified = VelocityPacketUtil.withMovement(event.packet, Vec3.ZERO);
+				if (VelocityPacketUtil.schedule(modified, event.listener)) event.cancel();
+			} else event.cancel();
 			return;
 		}
 		Vec3 current = Argon.mc.player.getDeltaMovement();
@@ -53,9 +59,8 @@ public final class ModifyVelocityMode implements VelocityModeHandler {
 				h == 0.0D ? current.x * preserveHorizontal.getValue() / 100.0D : incoming.x * h,
 				v == 0.0D ? current.y * preserveVertical.getValue() / 100.0D : incoming.y * v,
 				h == 0.0D ? current.z * preserveHorizontal.getValue() / 100.0D : incoming.z * h);
-		event.cancel();
 		var modified = VelocityPacketUtil.withMovement(event.packet, changed);
-		Argon.mc.execute(() -> VelocityPacketUtil.handle(modified));
+		if (VelocityPacketUtil.schedule(modified, event.listener)) event.cancel();
 	}
 	@Override public void reset(boolean flush) {}
 }

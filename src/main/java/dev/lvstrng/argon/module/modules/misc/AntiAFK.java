@@ -1,18 +1,25 @@
 package dev.lvstrng.argon.module.modules.misc;
 
+import dev.lvstrng.argon.Argon;
 import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.imixin.IKeyBinding;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.ModeSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
+import dev.lvstrng.argon.utils.action.ActionCoordinator.InputKey;
+import dev.lvstrng.argon.utils.action.ActionCoordinator.RotationMode;
+import dev.lvstrng.argon.utils.action.ActionLifetime;
+import dev.lvstrng.argon.utils.action.ActionPriorities;
+import dev.lvstrng.argon.utils.rotation.Rotation;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.glfw.GLFW;
 
-public final class AntiAFK extends Module implements TickListener {
+public final class AntiAFK extends Module implements TickListener, WorldStateResettable {
 	private static final long ACTION_HOLD_MILLIS = 500L;
 
 	private final NumberSetting delay = new NumberSetting(
@@ -22,7 +29,7 @@ public final class AntiAFK extends Module implements TickListener {
 	private final BooleanSetting rotate = new BooleanSetting(
 			EncryptedString.of("Rotate"), true);
 
-	private KeyMapping heldKey;
+	private InputKey heldKey;
 	private long nextActionAt;
 	private long releaseAt;
 
@@ -47,6 +54,14 @@ public final class AntiAFK extends Module implements TickListener {
 		eventManager.remove(TickListener.class, this);
 		releaseAction();
 		super.onDisable();
+	}
+
+	@Override
+	public void resetWorldState() {
+		releaseAction();
+		// A reconnect or dimension load should start a fresh inactivity window,
+		// not trigger an action immediately on the first tick in the new world.
+		resetDelay();
 	}
 
 	@Override
@@ -77,14 +92,20 @@ public final class AntiAFK extends Module implements TickListener {
 		}
 
 		heldKey = switch (action.getMode()) {
-			case Jump -> mc.options.keyJump;
-			case Forward -> mc.options.keyUp;
-			case Backward -> mc.options.keyDown;
-			case Strafe -> mc.player.tickCount % 2 == 0 ? mc.options.keyRight : mc.options.keyLeft;
+			case Jump -> InputKey.JUMP;
+			case Forward -> InputKey.FORWARD;
+			case Backward -> InputKey.BACKWARD;
+			case Strafe -> mc.player.tickCount % 2 == 0 ? InputKey.RIGHT : InputKey.LEFT;
 		};
-		heldKey.setDown(true);
+		Argon.INSTANCE.getActionCoordinator().requestInput(this, heldKey, true, false,
+				ActionPriorities.BACKGROUND, ActionLifetime.UNTIL_RELEASED, 40,
+				"AntiAFK periodic input");
 		if (rotate.getValue()) {
-			mc.player.setYRot(mc.player.getYRot() + (mc.player.tickCount % 2 == 0 ? 15.0F : -15.0F));
+			Argon.INSTANCE.getActionCoordinator().requestRotation(this,
+					new Rotation(mc.player.getYRot()
+							+ (mc.player.tickCount % 2 == 0 ? 15.0F : -15.0F), mc.player.getXRot()),
+					RotationMode.VISIBLE, ActionPriorities.BACKGROUND,
+					ActionLifetime.CURRENT_TICK, 1, "AntiAFK periodic turn");
 		}
 		releaseAt = now + ACTION_HOLD_MILLIS;
 	}
@@ -114,7 +135,7 @@ public final class AntiAFK extends Module implements TickListener {
 
 	private void releaseAction() {
 		if (heldKey != null) {
-			((IKeyBinding) heldKey).resetPressed();
+			Argon.INSTANCE.getActionCoordinator().releaseInput(this, heldKey);
 			heldKey = null;
 		}
 		releaseAt = 0L;

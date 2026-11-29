@@ -51,7 +51,8 @@ public final class ThemeManagerPanel {
 
 	public void render(GuiGraphicsExtractor context, int mouseX, int mouseY) {
 		GhostorTheme.glowOutline(context, x, y, x + width, y + height, GhostorTheme.RADIUS);
-		GhostorTheme.panel(context, x, y, x + width, y + height, GhostorTheme.SURFACE_GLASS, GhostorTheme.RADIUS);
+		GhostorTheme.panel(context, x, y, x + width, y + height,
+				GhostorTheme.windowColor(GhostorTheme.SURFACE_GLASS), GhostorTheme.RADIUS);
 		GhostorTheme.outline(context, x, y, x + width, y + height, GhostorTheme.ACCENT_BORDER, GhostorTheme.RADIUS);
 		context.fill(x + width / 2 - 14, y - 2, x + width / 2 + 14, y + 2, GhostorTheme.ACCENT.getRGB());
 		TextRenderer.drawString("Themes", context, x + 20, y + 24, GhostorTheme.TEXT.getRGB());

@@ -4,11 +4,15 @@ import dev.lvstrng.argon.Argon;
 import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.modules.misc.Freecam;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.ModeSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
+import dev.lvstrng.argon.utils.action.ActionCoordinator.MovementMode;
+import dev.lvstrng.argon.utils.action.ActionLifetime;
+import dev.lvstrng.argon.utils.action.ActionPriorities;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
@@ -18,7 +22,7 @@ import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
 
 /** Explicit movement-speed module for the Blatent category. */
-public final class Speed extends Module implements TickListener {
+public final class Speed extends Module implements TickListener, WorldStateResettable {
 	public enum Mode {
 		Vanilla,
 		Strafe
@@ -63,6 +67,11 @@ public final class Speed extends Module implements TickListener {
 	}
 
 	@Override
+	public void resetWorldState() {
+		removeVanillaModifier();
+	}
+
+	@Override
 	public void onTick() {
 		LocalPlayer player = mc.player;
 		if (player == null || mc.level == null || mc.gui.screen() != null) {
@@ -71,11 +80,10 @@ public final class Speed extends Module implements TickListener {
 		}
 		trackPlayer(player);
 
-		Fly fly = Argon.INSTANCE.getModuleManager().getModule(Fly.class);
 		Freecam freecam = Argon.INSTANCE.getModuleManager().getModule(Freecam.class);
 		if (player.isPassenger() || player.getAbilities().flying || player.isFallFlying()
 				|| player.isSwimming() || player.isInWater() || player.isInLava() || player.onClimbable()
-				|| fly != null && fly.isEnabled() || freecam != null && freecam.isEnabled()
+				|| freecam != null && freecam.isEnabled()
 				|| onlyOnGround.getValue() && !player.onGround()) {
 			removeVanillaModifier();
 			return;
@@ -87,6 +95,12 @@ public final class Speed extends Module implements TickListener {
 			return;
 		}
 
+		Argon.INSTANCE.getActionCoordinator().requestMovement(this, MovementMode.EXCLUSIVE,
+				ActionPriorities.MOVEMENT_ENHANCEMENT, ActionLifetime.CURRENT_TICK, 1,
+				"Speed movement", () -> applySpeed(player), this::removeVanillaModifier);
+	}
+
+	private void applySpeed(LocalPlayer player) {
 		if (sprint.getValue()) player.setSprinting(true);
 		if (mode.isMode(Mode.Vanilla)) {
 			applyVanillaModifier(player);
@@ -98,6 +112,7 @@ public final class Speed extends Module implements TickListener {
 		if (player.hurtTime > 0) return;
 		if (autoJump.getValue() && player.onGround()) player.jumpFromGround();
 
+		Vec2 input = player.input.getMoveVector();
 		Vec2 normalized = input.normalized();
 		double yaw = Math.toRadians(player.getYRot());
 		double movementSpeed = VANILLA_SPRINT_SPEED * speed.getValue();

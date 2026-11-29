@@ -1,9 +1,10 @@
 package dev.lvstrng.argon.module.modules.combat;
 
 import dev.lvstrng.argon.Argon;
-import dev.lvstrng.argon.event.events.HudListener;
+import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.*;
@@ -20,7 +21,7 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
-public final class AutoDoubleHand extends Module implements HudListener {
+public final class AutoDoubleHand extends Module implements TickListener, WorldStateResettable {
 	private final BooleanSetting stopOnCrystal = new BooleanSetting(EncryptedString.of("Stop On Crystal"), false)
 			.setDescription(EncryptedString.of("Stops while Auto Crystal is running"));
 	private final BooleanSetting checkShield = new BooleanSetting(EncryptedString.of("Check Shield"), false)
@@ -51,7 +52,7 @@ public final class AutoDoubleHand extends Module implements HudListener {
 			.setDescription(EncryptedString.of("Height to trigger at"));
 
 	private boolean belowHealth;
-	private boolean offhandHasNoTotem;
+	private boolean popped;
 
 	public AutoDoubleHand() {
 		super(EncryptedString.of("Auto Double Hand"),
@@ -60,47 +61,57 @@ public final class AutoDoubleHand extends Module implements HudListener {
 				Category.COMBAT);
 		addSettings(stopOnCrystal, checkShield, onPop, onHealth, predict, health, onGround, checkPlayers, distance, predictCrystals, checkAim, checkItems, activatesAbove);
 		belowHealth = false;
-		offhandHasNoTotem = false;
+		popped = false;
 	}
 
 	@Override
 	public void onEnable() {
-		eventManager.add(HudListener.class, this);
+		resetRuntimeState();
+		eventManager.add(TickListener.class, this);
 		super.onEnable();
 	}
 
 	@Override
 	public void onDisable() {
-		eventManager.remove(HudListener.class, this);
+		eventManager.remove(TickListener.class, this);
+		resetRuntimeState();
 		super.onDisable();
+	}
+
+	@Override
+	public void resetWorldState() {
+		resetRuntimeState();
+	}
+
+	public void onDeathProtection() {
+		if (isEnabled() && !isClientDisabled() && onPop.getValue()) popped = true;
+	}
+
+	private void resetRuntimeState() {
+		belowHealth = false;
+		popped = false;
 	}
 
 	@SuppressWarnings("all")
 	@Override
-	public void onRenderHud(HudEvent event) {
-		if (mc.player == null)
-			return;
+	public void onTick() {
+		boolean popThisTick = popped;
+		popped = false;
+		if (mc.player == null || mc.level == null || !mc.player.isAlive() || mc.gui.screen() != null) return;
 
 		if(Argon.INSTANCE.getModuleManager().getModule(AutoCrystal.class).crystalling && stopOnCrystal.getValue())
 			return;
 
 		double squaredDistance = distance.getValue() * distance.getValue();
-		Inventory inventory = mc.player.getInventory();
 
 		if (checkShield.getValue() && mc.player.isBlocking())
 			return;
 
-		if (mc.player.getOffhandItem().getItem() != Items.TOTEM_OF_UNDYING && onPop.getValue() && !offhandHasNoTotem) {
-			offhandHasNoTotem = true;
-			InventoryUtils.selectItemFromHotbar(Items.TOTEM_OF_UNDYING);
-		}
-
-		if (mc.player.getOffhandItem().getItem() == Items.TOTEM_OF_UNDYING)
-			offhandHasNoTotem = false;
+		if (popThisTick && onPop.getValue()) equipTotem();
 
 		if (mc.player.getHealth() <= health.getValue() && onHealth.getValue() && !belowHealth) {
 			belowHealth = true;
-			InventoryUtils.selectItemFromHotbar(Items.TOTEM_OF_UNDYING);
+			equipTotem();
 		}
 
 		if (mc.player.getHealth() > health.getValue())
@@ -115,72 +126,74 @@ public final class AutoDoubleHand extends Module implements HudListener {
 		if (!onGround.getValue() && mc.player.onGround())
 			return;
 
-		if (checkPlayers.getValue() && mc.level.players().parallelStream().filter(e -> e != mc.player).noneMatch(p -> mc.player.distanceToSqr(p) <= squaredDistance))
+		if (checkPlayers.getValue() && mc.level.players().stream()
+				.filter(WorldUtils::isValidCombatAimTarget)
+				.noneMatch(p -> mc.player.distanceToSqr(p) <= squaredDistance))
 			return;
 
 		double above = activatesAbove.getValue();
-		for (int floor = (int) Math.floor(above), i = 1; i <= floor; i++) {
-			if (!mc.level.getBlockState(mc.player.blockPosition().offset(0, -i, 0)).isAir())
+		for (int i = 1; i <= (int) Math.ceil(above); i++) {
+			if (!mc.level.getBlockState(BlockPos.containing(
+					mc.player.getX(), mc.player.getY() - Math.min(above, i), mc.player.getZ())).isAir())
 				return;
 		}
 
 		Vec3 playerPos = mc.player.position();
-		BlockPos playerBlockPos = new BlockPos((int) playerPos.x, (int) playerPos.y - (int) above, (int) playerPos.z);
-		if (!mc.level.getBlockState(new BlockPos(playerBlockPos)).isAir())
+		BlockPos playerBlockPos = BlockPos.containing(playerPos.x, playerPos.y - above, playerPos.z);
+		if (!mc.level.getBlockState(playerBlockPos).isAir())
 			return;
 
-		List<EndCrystal> crystals = nearbyCrystals();
-		ArrayList<Vec3> pos = new ArrayList<>();
-		crystals.forEach(e -> pos.add(e.position()));
-		if (predictCrystals.getValue()) {
-			Stream<BlockPos> s = BlockUtils.getAllInBoxStream(mc.player.blockPosition().offset(-6, -8, -6), mc.player.blockPosition().offset(6, 2, 6))
-					.filter(e -> mc.level.getBlockState(e).getBlock() == Blocks.OBSIDIAN || mc.level.getBlockState(e).getBlock() == Blocks.BEDROCK)
-					.filter(CrystalUtils::canPlaceCrystalClient);
-
-			if (checkAim.getValue()) {
-
-				if (checkItems.getValue())
-					s = s.filter(this::arePeopleAimingAtBlockAndHoldingCrystals);
-				else s = s.filter(this::arePeopleAimingAtBlock);
-			}
-			s.forEachOrdered(e -> pos.add(Vec3.atBottomCenterOf(e).add(0, 1, 0)));
-		}
-
-		for (Vec3 crys : pos) {
-			double damage = DamageUtils.crystalDamage(mc.player, crys);
-
-			if (damage >= mc.player.getHealth() + mc.player.getAbsorptionAmount()) {
-				InventoryUtils.selectItemFromHotbar(Items.TOTEM_OF_UNDYING);
-				break;
+		for (EndCrystal crystal : mc.level.getEntitiesOfClass(EndCrystal.class, mc.player.getBoundingBox().inflate(6))) {
+			if (lethal(crystal.position())) {
+				equipTotem();
+				return;
 			}
 		}
+		if (!predictCrystals.getValue()) return;
+		BlockPos center = mc.player.blockPosition();
+		BlockPos min = center.offset(-6, -8, -6);
+		BlockPos max = center.offset(6, 2, 6);
+		if (checkAim.getValue()) {
+			// Raycast once per player. The former loop repeated this for every candidate base.
+			for (var other : mc.level.players()) {
+				if (!WorldUtils.isValidCombatAimTarget(other) || checkItems.getValue() && !other.isHolding(Items.END_CRYSTAL)) continue;
+				Vec3 eyes = RotationUtils.getEyesPos(other);
+				var hit = mc.level.clip(new ClipContext(eyes, eyes.add(RotationUtils.getPlayerLookVec(other).scale(4.5)),
+						ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, other));
+				BlockPos pos = hit.getBlockPos();
+				if (hit.getType() == net.minecraft.world.phys.HitResult.Type.BLOCK && pos.getX() >= min.getX()
+						&& pos.getX() <= max.getX() && pos.getY() >= min.getY() && pos.getY() <= max.getY()
+						&& pos.getZ() >= min.getZ() && pos.getZ() <= max.getZ() && dangerousBase(pos)) {
+					equipTotem();
+					return;
+				}
+			}
+		} else {
+			for (BlockPos pos : BlockPos.betweenClosed(min, max)) {
+				if (dangerousBase(pos)) { equipTotem(); return; }
+			}
+		}
 	}
 
-	private List<EndCrystal> nearbyCrystals() {
-		Vec3 pos = mc.player.position();
-		return mc.level.getEntitiesOfClass(EndCrystal.class, new AABB(pos.add(-6.0, -6.0, -6.0), pos.add(6.0, 6.0, 6.0)), e -> true);
+	private void equipTotem() {
+		int selected = mc.player.getInventory().getSelectedSlot();
+		if (mc.player.getMainHandItem().is(Items.TOTEM_OF_UNDYING)) return;
+		for (int slot = 0; slot < 9; slot++) {
+			if (slot == selected || !mc.player.getInventory().getItem(slot).is(Items.TOTEM_OF_UNDYING)) continue;
+			Argon.INSTANCE.getActionCoordinator().requestHotbar(this, slot,
+					dev.lvstrng.argon.utils.action.ActionPriorities.LIFE_SAVING,
+					dev.lvstrng.argon.utils.action.ActionLifetime.CURRENT_TICK, 1, "Emergency totem", false, null);
+			return;
+		}
 	}
 
-	private boolean arePeopleAimingAtBlock(final BlockPos block) {
-		final Vec3[] eyesPos = new Vec3[1];
-		final BlockHitResult[] hitResult = new BlockHitResult[1];
-
-		return mc.level.players().parallelStream().filter(e -> e != mc.player).anyMatch(e -> {
-			eyesPos[0] = RotationUtils.getEyesPos(e);
-			hitResult[0] = mc.level.clip(new ClipContext(eyesPos[0], eyesPos[0].add(RotationUtils.getPlayerLookVec(e).scale(4.5)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, e));
-			return hitResult[0] != null && hitResult[0].getBlockPos().equals(block);
-		});
+	private boolean lethal(Vec3 point) {
+		return DamageUtils.crystalDamage(mc.player, point) >= mc.player.getHealth() + mc.player.getAbsorptionAmount();
 	}
 
-	private boolean arePeopleAimingAtBlockAndHoldingCrystals(final BlockPos block) {
-		final Vec3[] eyesPos = new Vec3[1];
-		final BlockHitResult[] hitResult = new BlockHitResult[1];
-
-		return mc.level.players().parallelStream().filter(e -> e != mc.player).filter(e -> e.isHolding(Items.END_CRYSTAL)).anyMatch(e -> {
-			eyesPos[0] = RotationUtils.getEyesPos(e);
-			hitResult[0] = mc.level.clip(new ClipContext(eyesPos[0], eyesPos[0].add(RotationUtils.getPlayerLookVec(e).scale(4.5)), ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, e));
-
-			return hitResult[0] != null && hitResult[0].getBlockPos().equals(block);
-		});
+	private boolean dangerousBase(BlockPos base) {
+		var state = mc.level.getBlockState(base);
+		return (state.is(Blocks.OBSIDIAN) || state.is(Blocks.BEDROCK))
+				&& CrystalUtils.canPlaceCrystalClient(base) && lethal(Vec3.atBottomCenterOf(base.above()));
 	}
 }

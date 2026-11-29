@@ -12,6 +12,7 @@ import dev.lvstrng.argon.gui.layout.GuiLayoutState;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
 import dev.lvstrng.argon.module.modules.client.ClickGUI;
+import dev.lvstrng.argon.module.modules.client.SelfDestruct;
 import dev.lvstrng.argon.module.setting.ActionSetting;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.ColorSetting;
@@ -70,6 +71,7 @@ public final class ConfigManager {
     private boolean dirty;
     private boolean applyActiveWhenWorldReady;
     private boolean shuttingDown;
+	private boolean persistenceFrozen;
     private long changeRevision;
 
     public ConfigManager() {
@@ -284,6 +286,18 @@ public final class ConfigManager {
         return saveCurrentTo(activeId);
     }
 
+	/**
+	 * Stops all subsequent live-state persistence for the rest of this process.
+	 * Self-destruct uses this only after synchronously saving the user's real
+	 * setup, so its in-memory identity scrub cannot overwrite that saved setup.
+	 */
+	public synchronized void freezePersistence() {
+		cancelPendingSave();
+		persistenceFrozen = true;
+		dirty = false;
+		changeRevision++;
+	}
+
     public synchronized Result<Void> saveCurrentTo(String id) {
         Meta meta = configs.get(id);
         if (meta == null) return Result.error("Config no longer exists");
@@ -358,14 +372,16 @@ public final class ConfigManager {
         if (!initialized || shuttingDown) return;
         shuttingDown = true;
         cancelPendingSave();
-        if (activeMeta().autoSave || DEFAULT_ID.equals(activeId)) saveCurrentTo(activeId);
+		if (!persistenceFrozen && (activeMeta().autoSave || DEFAULT_ID.equals(activeId))) {
+			saveCurrentTo(activeId);
+		}
         saveIndex();
         writer.shutdown();
         initialized = false;
     }
 
     private synchronized void onLiveStateChanged() {
-        if (!initialized || applying || shuttingDown) return;
+		if (!initialized || applying || shuttingDown || persistenceFrozen) return;
         dirty = true;
         changeRevision++;
         if (activeMeta().autoSave || DEFAULT_ID.equals(activeId)) scheduleAutosave();
@@ -403,7 +419,8 @@ public final class ConfigManager {
         if (Argon.INSTANCE != null && Argon.INSTANCE.getModuleManager() != null) {
             for (Module module : Argon.INSTANCE.getModuleManager().getModules()) {
                 JsonObject state = new JsonObject();
-                state.addProperty("enabled", useDefaults ? module.isDefaultEnabled() : module.isEnabled());
+				state.addProperty("enabled", module instanceof SelfDestruct || module instanceof ClickGUI
+						? false : useDefaults ? module.isDefaultEnabled() : module.isEnabled());
                 state.addProperty("clientDisabled", !useDefaults && module.isClientDisabled());
                 JsonObject settings = new JsonObject();
                 for (Setting<?> setting : module.getSettings()) {
@@ -485,6 +502,9 @@ public final class ConfigManager {
                 JsonObject state = entry.getValue().getAsJsonObject();
 				if (state.has("enabled") && (!state.get("enabled").isJsonPrimitive()
 						|| !state.getAsJsonPrimitive("enabled").isBoolean())) return Result.error("Invalid enabled state");
+				if (module instanceof SelfDestruct && booleanOr(state, "enabled", false)) {
+					return Result.error("Self Destruct cannot be enabled by a config");
+				}
 				if (state.has("clientDisabled") && (!state.get("clientDisabled").isJsonPrimitive()
 						|| !state.getAsJsonPrimitive("clientDisabled").isBoolean())) return Result.error("Invalid disabled state");
                 JsonElement settings = state.get("settings");
@@ -549,12 +569,21 @@ public final class ConfigManager {
                 if (module.getCategory() != Category.CLIENT && module.isEnabled()) module.setEnabled(false);
             }
             for (Module module : modules) {
-                JsonObject state = moduleState(savedModules, defaultModules, module);
+				JsonObject defaultState = moduleState(null, defaultModules, module);
+				JsonObject savedState = moduleStateOrNull(savedModules, module);
+				JsonObject state = savedState == null ? defaultState : savedState;
                 boolean disabled = booleanOr(state, "clientDisabled", false) && module.getOriginalCategory() != Category.CLIENT;
                 module.setClientDisabled(disabled);
-                applySettings(module, state.getAsJsonObject("settings"));
-                if (module instanceof ConfigStateProvider provider && state.has("moduleData")) {
-                    provider.loadConfigState(state.getAsJsonObject("moduleData"));
+				// Configs are intentionally sparse across client versions. Reset every
+				// setting to its captured factory value before overlaying saved keys so a
+				// newly-added/omitted setting cannot leak from the previously active config.
+				applySettings(module, defaultState.getAsJsonObject("settings"));
+				if (savedState != null) applySettings(module, savedState.getAsJsonObject("settings"));
+				if (module instanceof ConfigStateProvider provider) {
+					JsonObject moduleData = savedState != null && savedState.has("moduleData")
+							? savedState.getAsJsonObject("moduleData")
+							: defaultState.has("moduleData") ? defaultState.getAsJsonObject("moduleData") : null;
+					if (moduleData != null) provider.loadConfigState(moduleData);
                 }
             }
             if (root.has("guiLayout") && root.get("guiLayout").isJsonObject()) {
@@ -564,8 +593,16 @@ public final class ConfigManager {
                 clickGui.resetLayoutState();
             }
             for (Module module : modules) {
-                JsonObject state = moduleState(savedModules, defaultModules, module);
-                boolean enabled = booleanOr(state, "enabled", false) && !module.isClientDisabled();
+                JsonObject defaultState = moduleState(null, defaultModules, module);
+                JsonObject savedState = moduleStateOrNull(savedModules, module);
+                // A config may legitimately omit fields added by a later client
+                // version. Treat the saved object as an overlay instead of replacing
+                // the captured factory state wholesale.
+                boolean enabled = savedState == null
+                        ? booleanOr(defaultState, "enabled", false)
+                        : booleanOr(savedState, "enabled", booleanOr(defaultState, "enabled", false));
+                enabled &= !module.isClientDisabled();
+				if (module instanceof SelfDestruct || module instanceof ClickGUI) enabled = false;
                 if (keepGuiOpen && module instanceof ClickGUI) continue;
                 module.setEnabled(enabled);
             }
@@ -610,10 +647,16 @@ public final class ConfigManager {
 
     private JsonObject moduleState(JsonObject saved, JsonObject fallback, Module module) {
         String id = moduleId(module);
-        JsonElement state = saved.get(id);
+		JsonElement state = saved == null ? null : saved.get(id);
         if (state != null && state.isJsonObject()) return state.getAsJsonObject();
         return fallback.getAsJsonObject(id).deepCopy();
     }
+
+	private JsonObject moduleStateOrNull(JsonObject modules, Module module) {
+		if (modules == null) return null;
+		JsonElement state = modules.get(moduleId(module));
+		return state != null && state.isJsonObject() ? state.getAsJsonObject() : null;
+	}
 
     private void loadIndex() {
         configs.clear();
@@ -811,6 +854,11 @@ public final class ConfigManager {
             if (!(setting instanceof ActionSetting) && setting.getName() != null) {
                 result.put(setting.getName().toString(), setting);
             }
+        }
+        if (module instanceof dev.lvstrng.argon.module.modules.combat.Backtrack) {
+            result.put("Render Real Position", result.get("Render History"));
+            result.put("Real Position Color", result.get("History Color"));
+            result.put("Max Queued Packets", result.get("Max History Samples"));
         }
         return result;
     }

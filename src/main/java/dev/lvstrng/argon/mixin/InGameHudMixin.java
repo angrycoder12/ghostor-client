@@ -1,5 +1,6 @@
 package dev.lvstrng.argon.mixin;
 
+import dev.lvstrng.argon.Argon;
 import dev.lvstrng.argon.event.EventManager;
 import dev.lvstrng.argon.event.events.HudListener;
 import net.minecraft.client.DeltaTracker;
@@ -17,5 +18,7 @@ public class InGameHudMixin {
 		HudListener.HudEvent event = new HudListener.HudEvent(context, tickCounter.getGameTimeDeltaPartialTick(true));
 
 		EventManager.fire(event);
+		if (Argon.INSTANCE != null && Argon.INSTANCE.getActionCoordinator() != null)
+			Argon.INSTANCE.getActionCoordinator().commitFrameActions();
 	}
 }

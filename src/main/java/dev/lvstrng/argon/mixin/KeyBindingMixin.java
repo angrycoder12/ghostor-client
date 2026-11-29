@@ -2,6 +2,7 @@ package dev.lvstrng.argon.mixin;
 
 import dev.lvstrng.argon.imixin.IKeyBinding;
 import net.minecraft.client.KeyMapping;
+import org.lwjgl.glfw.GLFW;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 
@@ -18,6 +19,9 @@ public abstract class KeyBindingMixin implements IKeyBinding {
 	@Override
 	public boolean isActuallyPressed() {
 		int code = key.getValue();
+		if (key.getType() == InputConstants.Type.MOUSE) {
+			return GLFW.glfwGetMouseButton(mc.getWindow().handle(), code) == GLFW.GLFW_PRESS;
+		}
 		return InputConstants.isKeyDown(mc.getWindow(), code);
 	}
 

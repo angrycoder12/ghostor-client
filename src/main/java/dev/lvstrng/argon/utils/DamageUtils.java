@@ -7,10 +7,13 @@ import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.world.item.enchantment.ItemEnchantments;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Explosion;
@@ -43,7 +46,7 @@ public class DamageUtils {
 	 */
 	public static final RaycastFactory HIT_FACTORY = (context, blockPos) -> {
 		BlockState blockState = mc.level.getBlockState(blockPos);
-		if (blockState.getBlock().getExplosionResistance() < 600) return null;
+		if (blockState.isAir() || blockState.getCollisionShape(mc.level, blockPos).isEmpty()) return null;
 
 		return blockState.getCollisionShape(mc.level, blockPos).clip(context.start(), context.end(), blockPos);
 	};
@@ -71,7 +74,7 @@ public class DamageUtils {
 
 		double exposure = getExposure(explosionPos, targetBox, raycastFactory);
 		double impact = (1 - (modDistance / power)) * exposure;
-		float damage = (int) ((impact * impact + impact) / 2 * 7 * 12 + 1);
+		float damage = (int) ((impact * impact + impact) / 2 * 7 * power + 1);
 
 		return calculateReductions(damage, target, mc.level.damageSources().explosion(null));
 	}
@@ -142,6 +145,7 @@ public class DamageUtils {
 	}
 
 	public static GameType getGameMode(Player player) {
+		if (mc.getConnection() == null) return GameType.SPECTATOR;
 		PlayerInfo playerListEntry = mc.getConnection().getPlayerInfo(player.getUUID());
 		if (playerListEntry == null) return GameType.SPECTATOR;
 		return playerListEntry.getGameMode();
@@ -255,8 +259,20 @@ public class DamageUtils {
 
 
 	private static float protectionReduction(LivingEntity player, float damage, DamageSource source) {
-		//fixme float protLevel = EnchantmentHelper.getProtectionAmount(player.getWorld() instanceof ServerWorld serverWorld ? serverWorld : null, player, source);
-		return CombatRules.getDamageAfterMagicAbsorb(damage, /*protLevel*/ 0);
+		int protection = 0;
+		for (EquipmentSlot slot : new EquipmentSlot[] { EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET }) {
+			ItemStack stack = player.getItemBySlot(slot);
+			ItemEnchantments enchantments = stack.getOrDefault(DataComponents.ENCHANTMENTS, ItemEnchantments.EMPTY);
+			for (var entry : enchantments.entrySet()) {
+				var key = entry.getKey().unwrapKey();
+				if (key.isEmpty()) continue;
+				String id = key.get().identifier().getPath();
+				if (id.equals("protection")) protection += entry.getIntValue();
+				else if (id.equals("blast_protection") && source.is(net.minecraft.tags.DamageTypeTags.IS_EXPLOSION))
+					protection += entry.getIntValue() * 2;
+			}
+		}
+		return CombatRules.getDamageAfterMagicAbsorb(damage, Math.min(20, protection));
 	}
 
 

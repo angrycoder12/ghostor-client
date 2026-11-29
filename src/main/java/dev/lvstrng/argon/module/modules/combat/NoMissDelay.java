@@ -40,6 +40,7 @@ public final class NoMissDelay extends Module implements AttackListener, BlockBr
 
 	@Override
 	public void onAttack(AttackEvent event) {
+		if (mc.player == null || mc.hitResult == null) return;
 		if (onlyWeapon.getValue() && !WorldUtils.isWeapon(mc.player.getMainHandItem()))
 			return;
 
@@ -55,6 +56,7 @@ public final class NoMissDelay extends Module implements AttackListener, BlockBr
 
 	@Override
 	public void onBlockBreaking(BlockBreakingEvent event) {
+		if (mc.player == null || mc.hitResult == null) return;
 		if (onlyWeapon.getValue() && !WorldUtils.isWeapon(mc.player.getMainHandItem()))
 			return;
 

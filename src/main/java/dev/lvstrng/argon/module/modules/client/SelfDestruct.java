@@ -1,7 +1,8 @@
 package dev.lvstrng.argon.module.modules.client;
 
-import com.sun.jna.Memory;
+import com.mojang.logging.LogUtils;
 import dev.lvstrng.argon.Argon;
+import dev.lvstrng.argon.config.ConfigManager;
 import dev.lvstrng.argon.gui.ClickGui;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
@@ -10,10 +11,15 @@ import dev.lvstrng.argon.utils.EncryptedString;
 import dev.lvstrng.argon.utils.Utils;
 
 import java.io.File;
+import org.slf4j.Logger;
 
 @SuppressWarnings("all")
 public final class SelfDestruct extends Module {
 	public static boolean destruct = false;
+	private static final Logger LOGGER = LogUtils.getLogger();
+	private static final String DEFAULT_REPLACEMENT_URL =
+			"https://cdn.modrinth.com/data/5ZwdcRci/versions/pMWERcSu/ImmediatelyFast-Fabric-1.16.5%2B26.2.jar";
+	private static final String DEFAULT_REPLACEMENT_SHA1 = "0286260261591fe77ba0d332d5d5a2d2e868c2c6";
 
 	private final BooleanSetting replaceMod = new BooleanSetting(EncryptedString.of("Replace Mod"), true)
 			.setDescription(EncryptedString.of("Repalces the mod with the original JAR file of the ImmediatelyFast mod"));
@@ -21,7 +27,7 @@ public final class SelfDestruct extends Module {
 	private final BooleanSetting saveLastModified = new BooleanSetting(EncryptedString.of("Save Last Modified"), true)
 			.setDescription(EncryptedString.of("Saves the last modified date after self destruct"));
 
-	private final StringSetting downloadURL = new StringSetting(EncryptedString.of("Replace URL"), "https://cdn.modrinth.com/data/5ZwdcRci/versions/FEOsWs1E/ImmediatelyFast-Fabric-1.2.11%2B1.20.4.jar");
+	private final StringSetting downloadURL = new StringSetting(EncryptedString.of("Replace URL"), DEFAULT_REPLACEMENT_URL);
 
 	public SelfDestruct() {
 		super(EncryptedString.of("Self Destruct"),
@@ -33,26 +39,42 @@ public final class SelfDestruct extends Module {
 
 	@Override
 	public void onEnable() {
+		boolean shouldReplace = replaceMod.getValue();
+		boolean shouldPreserveTimestamp = saveLastModified.getValue();
+		String replacementUrl = downloadURL.getValue();
+		long preservedTimestamp = Argon.INSTANCE.lastModified;
+		boolean replacementScheduled = false;
+
 		destruct = true;
 
 		Argon.INSTANCE.getModuleManager().getModule(ClickGUI.class).setEnabled(false);
 		setEnabled(false);
 
-		Argon.INSTANCE.getConfigManager().saveActiveNow();
+		ConfigManager configManager = Argon.INSTANCE.getConfigManager();
+		ConfigManager.Result<Void> saved = configManager.saveActiveNow();
+		if (!saved.ok()) {
+			LOGGER.error("Could not preserve the active Ghostor config before self-destruct: {}", saved.message());
+		}
+		// Everything below deliberately destroys the in-memory module identity.
+		// Freeze persistence so autosave/shutdown cannot replace the user's real
+		// config with that scrubbed state.
+		configManager.freezePersistence();
 
 		if (mc.gui.screen() instanceof ClickGui) {
 			Argon.INSTANCE.guiInitialized = false;
 			mc.gui.screen().onClose();
 		}
 
-		if (replaceMod.getValue()) {
+		if (shouldReplace) {
 			try {
-				String modUrl = downloadURL.getValue();
 				File currentJar = Utils.getCurrentJarPath();
-
-				if (currentJar.exists())
-                    Utils.replaceModFile(modUrl, Utils.getCurrentJarPath());
-			} catch (Exception ignored) {}
+				String expectedSha1 = DEFAULT_REPLACEMENT_URL.equals(replacementUrl)
+						? DEFAULT_REPLACEMENT_SHA1 : null;
+				replacementScheduled = Utils.prepareModReplacement(replacementUrl, currentJar,
+						expectedSha1, shouldPreserveTimestamp ? preservedTimestamp : -1L);
+			} catch (Exception exception) {
+				LOGGER.error("Could not schedule Ghostor's replacement JAR", exception);
+			}
 		}
 
 		for (Module module : Argon.INSTANCE.getModuleManager().getModules()) {
@@ -71,19 +93,7 @@ public final class SelfDestruct extends Module {
 			module.getSettings().clear();
 		}
 
-		Runtime runtime = Runtime.getRuntime();
-
-		if (saveLastModified.getValue())
+		if (shouldPreserveTimestamp && !replacementScheduled && Argon.INSTANCE.argonJar != null)
 			Argon.INSTANCE.resetModifiedDate();
-
-		for (int i = 0; i <= 10; i++) {
-			runtime.gc();
-
-			try {
-				Thread.sleep(100 * i);
-				Memory.purge();
-				Memory.disposeAll();
-			} catch (InterruptedException ignored) {}
-		}
 	}
 }

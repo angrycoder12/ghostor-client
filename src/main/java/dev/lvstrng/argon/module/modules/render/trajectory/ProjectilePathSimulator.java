@@ -10,6 +10,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.ProjectileUtil;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
 import net.minecraft.world.item.BowItem;
 import net.minecraft.world.item.CrossbowItem;
 import net.minecraft.world.item.Item;
@@ -28,14 +29,56 @@ public final class ProjectilePathSimulator {
 	private record Profile(double speed, double roll, double gravity, double airDrag, double waterDrag,
 			UpdateOrder order, double radius) {}
 	public record Path(List<Vec3> points, HitResult hit) {}
+	private boolean cacheInitialized;
+	private Object cachedLevel;
+	private long cachedGameTime;
+	private Item cachedItem;
+	private int cachedComponentsHash;
+	private int cachedUseTicks;
+	private boolean cachedFishing;
+	private boolean cachedAllProjectiles;
+	private int cachedMaxSteps;
+	private double cachedX, cachedY, cachedZ;
+	private double cachedMotionX, cachedMotionY, cachedMotionZ;
+	private float cachedYaw, cachedPitch;
+	private Path cachedPath;
 
 	public Path simulate(Player player, float delta, boolean allProjectiles, int maxSteps) {
 		ItemStack stack = activeStack(player);
+		Vec3 playerPosition = player.getPosition(delta);
+		Vec3 playerMotion = player.getKnownMovement();
+		float yaw = player.getViewYRot(delta);
+		float pitch = player.getViewXRot(delta);
+		long gameTime = player.level().getGameTime();
+		int componentsHash = stack.getComponents().hashCode();
+		int useTicks = player.isUsingItem() ? player.getTicksUsingItem() : 0;
+		boolean fishing = player.fishing != null;
+		if (cacheInitialized && cachedLevel == player.level() && cachedGameTime == gameTime
+				&& cachedItem == stack.getItem() && cachedComponentsHash == componentsHash
+				&& cachedUseTicks == useTicks && cachedFishing == fishing
+				&& cachedAllProjectiles == allProjectiles && cachedMaxSteps == maxSteps
+				&& Double.compare(cachedX, playerPosition.x) == 0
+				&& Double.compare(cachedY, playerPosition.y) == 0
+				&& Double.compare(cachedZ, playerPosition.z) == 0
+				&& Double.compare(cachedMotionX, playerMotion.x) == 0
+				&& Double.compare(cachedMotionY, playerMotion.y) == 0
+				&& Double.compare(cachedMotionZ, playerMotion.z) == 0
+				&& Float.compare(cachedYaw, yaw) == 0 && Float.compare(cachedPitch, pitch) == 0) {
+			return cachedPath;
+		}
 		Profile profile = profile(player, stack, allProjectiles);
-		if (profile == null) return null;
-		Vec3 position = startPosition(player, delta);
-		Vec3 motion = initialMotion(player, delta, profile);
-		if (motion.lengthSqr() < 1.0E-7D) return null;
+		Path path = null;
+		if (profile != null) {
+			Vec3 position = startPosition(player, stack, playerPosition, yaw);
+			Vec3 motion = initialMotion(playerMotion, yaw, pitch, player.onGround(), profile);
+			if (motion.lengthSqr() >= 1.0E-7D) path = simulatePath(player, position, motion, profile, maxSteps);
+		}
+		cache(player, stack, allProjectiles, maxSteps, playerPosition, playerMotion,
+				yaw, pitch, gameTime, componentsHash, useTicks, fishing, path);
+		return path;
+	}
+
+	private static Path simulatePath(Player player, Vec3 position, Vec3 motion, Profile profile, int maxSteps) {
 		ArrayList<Vec3> points = new ArrayList<>(Math.min(maxSteps + 1, 601));
 		points.add(position);
 		HitResult impact = null;
@@ -65,7 +108,7 @@ public final class ProjectilePathSimulator {
 	}
 
 	private static boolean canHit(Entity entity) {
-		return entity instanceof LivingEntity living && living.isAlive() && !living.isSpectator() && entity.isPickable();
+		return entity.isAlive() && !entity.isSpectator() && entity.canBeHitByProjectile();
 	}
 
 	private static ItemStack activeStack(Player player) {
@@ -100,7 +143,8 @@ public final class ProjectilePathSimulator {
 					firework ? UpdateOrder.Throwable : UpdateOrder.Arrow, .3);
 		}
 		if (item == Items.TRIDENT) {
-			if (!player.isUsingItem()) return null;
+			if (!player.isUsingItem() || player.getTicksUsingItem() < 10 || stack.nextDamageWillBreak()
+					|| EnchantmentHelper.getTridentSpinAttackStrength(stack, player) > 0.0F) return null;
 			return new Profile(2.5, 0, .05, .99, .99, UpdateOrder.Arrow, .3);
 		}
 		if (item == Items.EXPERIENCE_BOTTLE) return new Profile(.7, -20, .07, .99, .8, UpdateOrder.Throwable, .25);
@@ -109,26 +153,60 @@ public final class ProjectilePathSimulator {
 		if (item == Items.WIND_CHARGE) return new Profile(1.5, 0, 0, 1, 1, UpdateOrder.Throwable, .3);
 		if (item == Items.FISHING_ROD) {
 			if (player.fishing != null) return null;
-			return new Profile(1.5, 0, .03, .92, 0, UpdateOrder.Fishing, .25);
+			return new Profile(1.1, 0, .03, .92, 0, UpdateOrder.Fishing, .25);
 		}
 		if (item == Items.SNOWBALL || item == Items.EGG || item == Items.ENDER_PEARL)
 			return new Profile(1.5, 0, .03, .99, .8, UpdateOrder.Throwable, .25);
 		return null;
 	}
 
-	private static Vec3 startPosition(Player player, float delta) {
-		double yaw = Math.toRadians(player.getViewYRot(delta));
-		return player.getPosition(delta).add(-Math.cos(yaw) * .16D,
-				player.getEyeHeight() - .1D, -Math.sin(yaw) * .16D);
+	private static Vec3 startPosition(Player player, ItemStack stack, Vec3 playerPosition, float yawDegrees) {
+		if (stack.is(Items.FISHING_ROD)) {
+			double yaw = Math.toRadians(yawDegrees);
+			return playerPosition.add(-Math.sin(yaw) * .3D, player.getEyeHeight(), Math.cos(yaw) * .3D);
+		}
+		double yOffset = stack.is(Items.CROSSBOW) && stack.getOrDefault(
+				DataComponents.CHARGED_PROJECTILES, ChargedProjectiles.EMPTY).contains(Items.FIREWORK_ROCKET)
+				? .15D : .1D;
+		return playerPosition.add(0.0D, player.getEyeHeight() - yOffset, 0.0D);
 	}
 
-	private static Vec3 initialMotion(Player player, float delta, Profile profile) {
-		float pitchRad = (player.getViewXRot(delta) + (float) profile.roll) * Mth.DEG_TO_RAD;
-		float yawRad = player.getViewYRot(delta) * Mth.DEG_TO_RAD;
+	private static Vec3 initialMotion(Vec3 playerMotion, float yaw, float pitch,
+			boolean onGround, Profile profile) {
+		float pitchRad = (pitch + (float) profile.roll) * Mth.DEG_TO_RAD;
+		float yawRad = yaw * Mth.DEG_TO_RAD;
 		Vec3 direction = new Vec3(-Mth.sin(yawRad) * Mth.cos(pitchRad),
 				-Mth.sin(pitchRad), Mth.cos(yawRad) * Mth.cos(pitchRad)).normalize();
 		Vec3 motion = direction.scale(profile.speed);
-		Vec3 playerMotion = player.getDeltaMovement();
-		return motion.add(playerMotion.x, player.onGround() ? 0.0D : playerMotion.y, playerMotion.z);
+		return motion.add(playerMotion.x, onGround ? 0.0D : playerMotion.y, playerMotion.z);
+	}
+
+	private void cache(Player player, ItemStack stack, boolean allProjectiles, int maxSteps,
+			Vec3 position, Vec3 motion, float yaw, float pitch, long gameTime,
+			int componentsHash, int useTicks, boolean fishing, Path path) {
+		cacheInitialized = true;
+		cachedLevel = player.level();
+		cachedGameTime = gameTime;
+		cachedItem = stack.getItem();
+		cachedComponentsHash = componentsHash;
+		cachedUseTicks = useTicks;
+		cachedFishing = fishing;
+		cachedAllProjectiles = allProjectiles;
+		cachedMaxSteps = maxSteps;
+		cachedX = position.x;
+		cachedY = position.y;
+		cachedZ = position.z;
+		cachedMotionX = motion.x;
+		cachedMotionY = motion.y;
+		cachedMotionZ = motion.z;
+		cachedYaw = yaw;
+		cachedPitch = pitch;
+		cachedPath = path;
+	}
+
+	public void reset() {
+		cacheInitialized = false;
+		cachedLevel = null;
+		cachedPath = null;
 	}
 }

@@ -29,6 +29,10 @@ public final class BlockEspEntry {
 		return state.getBlock();
 	}
 
+	public BlockState state() {
+		return state;
+	}
+
 	public void update(BlockState state) {
 		this.state = state;
 	}

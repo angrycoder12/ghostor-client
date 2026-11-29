@@ -1,13 +1,16 @@
 package dev.lvstrng.argon.module.modules.combat.velocity;
 
+import com.mojang.logging.LogUtils;
 import dev.lvstrng.argon.Argon;
 import net.minecraft.network.PacketListener;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundExplodePacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.world.phys.Vec3;
+import org.slf4j.Logger;
 
 final class VelocityPacketUtil {
+	private static final Logger LOGGER = LogUtils.getLogger();
 	private VelocityPacketUtil() {}
 	static boolean isLocalVelocity(Packet<?> packet) {
 		return packet instanceof ClientboundSetEntityMotionPacket motion
@@ -30,12 +33,17 @@ final class VelocityPacketUtil {
 		return packet;
 	}
 	@SuppressWarnings({"rawtypes", "unchecked"})
-	static void handle(Packet<?> packet) {
-		if (Argon.mc.getConnection() == null) return;
+	static boolean schedule(Packet<?> packet, PacketListener listener) {
+		if (listener == null || listener != Argon.mc.getConnection()) return false;
 		try {
-			((Packet) packet).handle((PacketListener) Argon.mc.getConnection());
-		} catch (RuntimeException ignored) {
-			// World replacement can invalidate a delayed event during cleanup.
+			// Queue through Minecraft's ordered packet processor. Unlike mc.execute,
+			// this preserves wire order relative to corrections and packets received
+			// immediately after the modified/delayed packet.
+			Argon.mc.packetProcessor().scheduleIfPossible(listener, (Packet) packet);
+			return true;
+		} catch (RuntimeException exception) {
+			LOGGER.debug("Velocity rejected queued packet {}", packet.type(), exception);
+			return false;
 		}
 	}
 }

@@ -1,14 +1,21 @@
 package dev.lvstrng.argon.module.modules.combat;
 
-import dev.lvstrng.argon.event.events.MovementPacketListener;
+import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.ModeSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
 import dev.lvstrng.argon.utils.InventoryUtils;
 import dev.lvstrng.argon.utils.WorldUtils;
+import dev.lvstrng.argon.Argon;
+import dev.lvstrng.argon.utils.action.ActionLifetime;
+import dev.lvstrng.argon.utils.action.ActionPriorities;
+import dev.lvstrng.argon.utils.action.ActionType;
+import dev.lvstrng.argon.utils.action.ActionCoordinator.RotationMode;
+import dev.lvstrng.argon.utils.rotation.Rotation;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
@@ -32,7 +39,7 @@ import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
 /** Crow-style automatic self-box placement, adapted to the 26.2 interaction protocol. */
-public final class BlockIn extends Module implements MovementPacketListener {
+public final class BlockIn extends Module implements TickListener, WorldStateResettable {
 	private static final int[][] WALL_OFFSETS = {
 			{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1},
 			{1, 1, 0}, {-1, 1, 0}, {0, 1, 1}, {0, 1, -1}
@@ -43,11 +50,8 @@ public final class BlockIn extends Module implements MovementPacketListener {
 
 	public enum RaycastMode {
 		Normal,
-		Strict,
 		Grim
 	}
-
-	private static BlockIn instance;
 
 	private final NumberSetting placeRange = new NumberSetting(
 			EncryptedString.of("Place range"), 3.0D, 6.0D, 4.5D, 0.1D);
@@ -67,7 +71,7 @@ public final class BlockIn extends Module implements MovementPacketListener {
 			EncryptedString.of("Raycast"), RaycastMode.Grim, RaycastMode.class);
 
 	private final List<BlockPos> placeQueue = new ArrayList<>();
-	private int previousSlot = -1;
+
 	private boolean active;
 	private BlockPos anchorPos;
 	private PlaceInfo currentTarget;
@@ -79,10 +83,6 @@ public final class BlockIn extends Module implements MovementPacketListener {
 	private float pitchVelocity;
 	private boolean rotationSeeded;
 
-	private boolean temporaryRotation;
-	private float savedClientYaw;
-	private float savedClientPitch;
-
 	public BlockIn() {
 		super(EncryptedString.of("BlockIn"),
 				EncryptedString.of("Automatically places a protective block box around you"),
@@ -90,26 +90,29 @@ public final class BlockIn extends Module implements MovementPacketListener {
 				Category.COMBAT);
 		addSettings(placeRange, placeDelay, rotationSpeed, topCap, bottomCap, swing,
 				autoDisable, grimBypass, silent, randomOffsetStrength, raycastMode);
-		instance = this;
 	}
 
 	@Override
 	public void onEnable() {
 		resetRuntime(false);
-		eventManager.add(MovementPacketListener.class, this, -1000);
+		eventManager.add(TickListener.class, this, -1000);
 		super.onEnable();
 	}
 
 	@Override
 	public void onDisable() {
-		eventManager.remove(MovementPacketListener.class, this);
+		eventManager.remove(TickListener.class, this);
 		resetRuntime(true);
 		super.onDisable();
 	}
 
 	@Override
-	public void onSendMovementPackets() {
-		restoreTemporaryRotation();
+	public void resetWorldState() {
+		resetRuntime(true);
+	}
+
+	@Override
+	public void onTick() {
 		if (mc.player == null || mc.level == null || mc.gameMode == null || mc.gui.screen() != null) {
 			resetRuntime(true);
 			return;
@@ -118,14 +121,8 @@ public final class BlockIn extends Module implements MovementPacketListener {
 		if (!active) tryStart();
 		if (!active) return;
 
-		if (!isHoldingPlaceableBlock()) {
-			int blockSlot = findBestBlockSlot();
-			if (blockSlot == -1) {
-				finish();
-				return;
-			}
-			InventoryUtils.setInvSlot(blockSlot);
-		}
+		int blockSlot = isHoldingPlaceableBlock() ? mc.player.getInventory().getSelectedSlot() : findBestBlockSlot();
+		if (blockSlot < 0) { finish(); return; }
 
 		if (delayTicks > 0) delayTicks--;
 		if (currentTarget == null || !isReplaceable(currentTarget.targetPos)) acquireNextTarget();
@@ -144,35 +141,23 @@ public final class BlockIn extends Module implements MovementPacketListener {
 		currentTarget.rotationYaw = targetRotation[0];
 		currentTarget.rotationPitch = targetRotation[1];
 
+		var coordinator = Argon.INSTANCE.getActionCoordinator();
+		coordinator.requestHotbar(this, blockSlot, ActionPriorities.PLACEMENT, ActionLifetime.CURRENT_TICK, 1, "BlockIn block");
 		stepAim(targetRotation[0], targetRotation[1]);
-		if (!silent.getValue()) {
-			mc.player.setYRot(serverYaw);
-			mc.player.setXRot(Mth.clamp(serverPitch, -89.5F, 89.5F));
+		Argon.INSTANCE.getActionCoordinator().requestRotation(this,
+				new Rotation(serverYaw, Mth.clamp(serverPitch, -89.5F, 89.5F)),
+				silent.getValue() ? RotationMode.SILENT : RotationMode.VISIBLE,
+				ActionPriorities.PLACEMENT, ActionLifetime.CURRENT_TICK, 1,
+				"BlockIn placement face");
+		if (delayTicks <= 0 && rotationReady()) {
+			PlaceInfo expected = currentTarget;
+			coordinator.requestUse(this, InteractionHand.MAIN_HAND,
+					dev.lvstrng.argon.utils.action.ActionCoordinator.UseMode.SINGLE,
+					ActionPriorities.PLACEMENT, ActionLifetime.CURRENT_TICK, 1, "BlockIn place", true, true, () -> {
+						if (currentTarget != expected || !active || mc.gui.screen() != null) return false;
+						return attemptPlace();
+					});
 		}
-
-		if (delayTicks <= 0 && rotationReady()) attemptPlace();
-	}
-
-	/** Temporarily exposes the silent server rotation while LocalPlayer builds its movement packet. */
-	public static void prepareMovementPacket() {
-		BlockIn module = instance;
-		if (module == null || !module.isEnabled() || module.isClientDisabled()
-				|| !module.active || !module.silent.getValue() || module.mc.player == null
-				|| module.currentTarget == null) {
-			return;
-		}
-		module.restoreTemporaryRotation();
-		module.savedClientYaw = module.mc.player.getYRot();
-		module.savedClientPitch = module.mc.player.getXRot();
-		module.mc.player.setYRot(module.serverYaw);
-		module.mc.player.setXRot(module.serverPitch);
-		module.temporaryRotation = true;
-	}
-
-	/** Restores the user's view after the movement packet has captured a silent rotation. */
-	public static void finishMovementPacket() {
-		BlockIn module = instance;
-		if (module != null) module.restoreTemporaryRotation();
 	}
 
 	private void tryStart() {
@@ -189,31 +174,31 @@ public final class BlockIn extends Module implements MovementPacketListener {
 			return;
 		}
 
-		if (previousSlot == -1) previousSlot = mc.player.getInventory().getSelectedSlot();
-		InventoryUtils.setInvSlot(blockSlot);
 		active = true;
 		delayTicks = 0;
 		seedRotation();
 		acquireNextTarget();
 	}
 
-	private void attemptPlace() {
-		if (currentTarget == null) return;
+	private boolean attemptPlace() {
+		if (currentTarget == null) return false;
 		if (!isReplaceable(currentTarget.targetPos)) {
 			currentTarget = null;
-			return;
+			return false;
 		}
 		if (!passesRaycast(currentTarget)) {
 			placeQueue.add(currentTarget.targetPos);
 			currentTarget = null;
-			return;
+			return false;
 		}
-		if (doPlace(currentTarget)) delayTicks = nextDelayTicks();
+		boolean placed = doPlace(currentTarget);
+		if (placed) delayTicks = nextDelayTicks();
 		currentTarget = null;
 		if (placeQueue.isEmpty()) {
 			acquireNextTarget();
 			if (currentTarget == null && autoDisable.getValue()) finish();
 		}
+		return placed;
 	}
 
 	private void acquireNextTarget() {
@@ -305,10 +290,6 @@ public final class BlockIn extends Module implements MovementPacketListener {
 		ItemStack held = mc.player.getMainHandItem();
 		if (!(held.getItem() instanceof BlockItem)) return false;
 
-		// 26.2 sends interaction and rotation separately. Send the settled rotation first
-		// so the server evaluates the same face that Crow's UpdateEvent raycast selected.
-		mc.player.connection.send(new ServerboundMovePlayerPacket.Rot(
-				serverYaw, serverPitch, mc.player.onGround(), mc.player.horizontalCollision));
 		BlockHitResult hit = new BlockHitResult(info.hitVec, info.face, info.neighbor, false);
 		InteractionResult result = mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, hit);
 		if (result.consumesAction() && swing.getValue()) mc.player.swing(InteractionHand.MAIN_HAND);
@@ -412,13 +393,7 @@ public final class BlockIn extends Module implements MovementPacketListener {
 		serverYaw += yawStep;
 		serverPitch = Mth.clamp(serverPitch + pitchStep, -89.5F, 89.5F);
 
-		// Crow's PLACE profile keeps the rendered head/body following the server
-		// rotation even when the first-person camera is silent.
-		mc.player.yHeadRotO = mc.player.yHeadRot;
-		mc.player.setYHeadRot(serverYaw);
-		mc.player.yBodyRotO = mc.player.yBodyRot;
-		mc.player.setYBodyRot(mc.player.yBodyRot
-				+ Mth.wrapDegrees(serverYaw - mc.player.yBodyRot) * 0.4F);
+
 	}
 
 	private float stepAxis(float error, float cap, float minimumSpeed, float stiffness,
@@ -469,12 +444,9 @@ public final class BlockIn extends Module implements MovementPacketListener {
 	}
 
 	private void resetRuntime(boolean restoreSlot) {
-		restoreTemporaryRotation();
-		if (restoreSlot && previousSlot != -1 && mc.player != null) {
-			InventoryUtils.setInvSlot(previousSlot);
-		}
+		if (restoreSlot && Argon.INSTANCE.getActionCoordinator() != null)
+			Argon.INSTANCE.getActionCoordinator().releaseAll(this);
 		placeQueue.clear();
-		if (restoreSlot) previousSlot = -1;
 		active = false;
 		anchorPos = null;
 		currentTarget = null;
@@ -482,15 +454,6 @@ public final class BlockIn extends Module implements MovementPacketListener {
 		rotationSeeded = false;
 		yawVelocity = 0.0F;
 		pitchVelocity = 0.0F;
-	}
-
-	private void restoreTemporaryRotation() {
-		if (!temporaryRotation) return;
-		if (mc.player != null) {
-			mc.player.setYRot(savedClientYaw);
-			mc.player.setXRot(savedClientPitch);
-		}
-		temporaryRotation = false;
 	}
 
 	private static final class PlaceInfo {

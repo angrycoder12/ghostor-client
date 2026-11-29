@@ -25,11 +25,28 @@ public final class GhostorIcons {
                 context.fill(x + 1, y + 12, x + 6, y + 14, c);
                 context.fill(x + 10, y + 12, x + 15, y + 14, c);
             }
+			case MACE -> {
+				context.fill(x + 3, y + 2, x + 13, y + 6, c);
+				context.fill(x + 6, y + 6, x + 10, y + 10, c);
+				context.fill(x + 7, y + 9, x + 9, y + 16, c);
+			}
+			case SPEAR -> {
+				diagonal(context, x + 2, y + 14, 12, -1, c);
+				context.fill(x + 12, y + 1, x + 16, y + 5, c);
+			}
             case MISC -> {
                 context.outline(x + 2, y + 3, 12, 11, c);
                 context.fill(x + 4, y + 1, x + 12, y + 3, c);
                 context.fill(x + 7, y + 5, x + 9, y + 14, c);
             }
+			case BASE_HUNTING -> {
+				RenderUtils.renderCircle(context, color, x + 8, y + 8, 7, 20);
+				RenderUtils.renderCircle(context, GhostorTheme.SIDEBAR, x + 8, y + 8, 4, 16);
+				context.fill(x + 7, y + 1, x + 9, y + 6, c);
+				context.fill(x + 7, y + 10, x + 9, y + 15, c);
+				context.fill(x + 1, y + 7, x + 6, y + 9, c);
+				context.fill(x + 10, y + 7, x + 15, y + 9, c);
+			}
             case RENDER -> {
                 context.outline(x + 1, y + 2, 14, 10, c);
                 context.fill(x + 7, y + 12, x + 9, y + 15, c);

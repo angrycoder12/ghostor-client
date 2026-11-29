@@ -13,7 +13,10 @@ import dev.lvstrng.argon.utils.RenderUtils;
 import dev.lvstrng.argon.utils.TextRenderer;
 import dev.lvstrng.argon.utils.Utils;
 import java.awt.*;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.multiplayer.PlayerInfo;
 
@@ -30,6 +33,9 @@ public final class HUD extends Module implements HudListener {
 	private final BooleanSetting info = new BooleanSetting(EncryptedString.of("Info"), true);
 	private final BooleanSetting modules = new BooleanSetting("Modules", true)
 			.setDescription(EncryptedString.of("Renders module array list"));
+	private final Map<Module, String> cachedNames = new IdentityHashMap<>();
+	private List<Module> cachedEnabledModules = List.of();
+	private boolean cachedCustomFont;
 
 	public HUD() {
 		super(EncryptedString.of("HUD"),
@@ -48,29 +54,17 @@ public final class HUD extends Module implements HudListener {
 	@Override
 	public void onDisable() {
 		eventManager.remove(HudListener.class, this);
+		cachedNames.clear();
+		cachedEnabledModules = List.of();
 		super.onDisable();
 	}
 
 	@Override
 	public void onRenderHud(HudEvent event) {
 		if (mc.gui.screen() != Argon.INSTANCE.clickGui) {
-			final List<Module> enabledModules = Argon.INSTANCE.
-					getModuleManager().
-					getEnabledModules().
-					stream().
-					sorted((module1, module2) -> {
-						CharSequence name1 = module1.getName();
-						CharSequence name2 = module2.getName();
-
-						int filteredLength1 = TextRenderer.getWidth(name1);
-						int filteredLength2 = TextRenderer.getWidth(name2);
-
-						return Integer.compare(filteredLength2, filteredLength1);
-					}).
-					toList();
-
 			GuiGraphicsExtractor context = event.context;
 			boolean customFont = ClickGUI.customFont.getValue();
+			List<Module> enabledModules = enabledModules(customFont);
 
 			if (!(mc.gui.screen() instanceof ClickGui)) {
 
@@ -125,5 +119,32 @@ public final class HUD extends Module implements HudListener {
 				}
 			}
 		}
+	}
+
+	private List<Module> enabledModules(boolean customFont) {
+		List<Module> allModules = Argon.INSTANCE.getModuleManager().getModules();
+		int enabledCount = 0;
+		boolean dirty = customFont != cachedCustomFont;
+		for (Module module : allModules) {
+			if (!module.isEnabled()) continue;
+			enabledCount++;
+			String cachedName = cachedNames.get(module);
+			if (cachedName == null || !cachedName.contentEquals(module.getName())) dirty = true;
+		}
+		if (enabledCount != cachedEnabledModules.size()) dirty = true;
+		if (!dirty) return cachedEnabledModules;
+
+		ArrayList<Module> rebuilt = new ArrayList<>(enabledCount);
+		cachedNames.clear();
+		for (Module module : allModules) {
+			if (!module.isEnabled()) continue;
+			rebuilt.add(module);
+			cachedNames.put(module, module.getName().toString());
+		}
+		rebuilt.sort((first, second) -> Integer.compare(
+				TextRenderer.getWidth(second.getName()), TextRenderer.getWidth(first.getName())));
+		cachedEnabledModules = List.copyOf(rebuilt);
+		cachedCustomFont = customFont;
+		return cachedEnabledModules;
 	}
 }

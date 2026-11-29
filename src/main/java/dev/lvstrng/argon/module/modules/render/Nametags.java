@@ -125,11 +125,18 @@ public final class Nametags extends Module implements HudListener {
     }
 
     public boolean shouldHideVanilla(Player player) {
-        return isEnabled() && player != mc.player && player.isAlive();
+		// Remove Tags deliberately suppresses an otherwise valid tag. In normal
+		// replacement mode this is exactly the same predicate used for drawing.
+		return isEnabled() && isValidTagTarget(player);
     }
 
 	private boolean shouldDraw(Player player) {
-		return player != mc.player && player.isAlive() && !AntiBot.renderBot(player)
+		return isValidTagTarget(player);
+	}
+
+	private boolean isValidTagTarget(Player player) {
+		return player != null && player != mc.player && player.isAlive() && !player.isRemoved()
+				&& !player.isSpectator() && !AntiBot.renderBot(player)
 				&& (showInvis.getValue() || !player.isInvisible());
 	}
 

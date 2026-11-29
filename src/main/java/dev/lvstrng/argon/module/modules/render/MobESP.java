@@ -10,6 +10,7 @@ import dev.lvstrng.argon.event.events.GameRenderListener;
 import dev.lvstrng.argon.gui.ClickGui;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.modules.render.blockesp.BlockEspShapeMode;
 import dev.lvstrng.argon.module.modules.render.mobesp.MobEspData;
 import dev.lvstrng.argon.module.setting.ActionSetting;
@@ -31,16 +32,17 @@ import java.util.Set;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.item.SpawnEggItem;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 /** PlayerESP-style rendering for selected living, non-player entity types. */
-public final class MobESP extends Module implements GameRenderListener, ConfigStateProvider {
+public final class MobESP extends Module implements GameRenderListener, ConfigStateProvider, WorldStateResettable {
 	private static final Gson GSON = new GsonBuilder().create();
 	public final ActionSetting entities = new ActionSetting("Entities", this::openSelector)
 			.setDescription("Choose mobs and edit individual overrides");
@@ -57,6 +59,11 @@ public final class MobESP extends Module implements GameRenderListener, ConfigSt
 	private final Set<String> selected = new HashSet<>();
 	private final Map<String, MobEspData> custom = new HashMap<>();
 	private final MobEspData global = new MobEspData();
+	private Vec3 selectionOrigin = Vec3.ZERO;
+	private final PriorityQueue<LivingEntity> nearest = new PriorityQueue<>(
+			Comparator.comparingDouble(this::selectionDistanceSquared).reversed());
+	private final ArrayList<LivingEntity> ordered = new ArrayList<>();
+	private List<EntityType<?>> selectableTypes;
 
 	public MobESP() {
 		super("Mob ESP", "Highlights selected mobs in the world", -1, Category.RENDER);
@@ -65,7 +72,7 @@ public final class MobESP extends Module implements GameRenderListener, ConfigSt
 	}
 
 	@Override public void onEnable() { eventManager.add(GameRenderListener.class, this); super.onEnable(); }
-	@Override public void onDisable() { eventManager.remove(GameRenderListener.class, this); super.onDisable(); }
+	@Override public void onDisable() { eventManager.remove(GameRenderListener.class, this); resetWorldState(); super.onDisable(); }
 
 	@Override
 	public void onGameRender(GameRenderEvent event) {
@@ -73,20 +80,26 @@ public final class MobESP extends Module implements GameRenderListener, ConfigSt
 		refreshGlobal();
 		double maxDistanceSq = renderDistance.getValue() * renderDistance.getValue();
 		int limit = maxEntities.getValueInt();
-		PriorityQueue<Candidate> nearest = new PriorityQueue<>(limit,
-				Comparator.comparingDouble(Candidate::distanceSq).reversed());
+		selectionOrigin = mc.player.position();
+		nearest.clear();
+		ordered.clear();
 		for (Entity entity : mc.level.entitiesForRendering()) {
 			if (!valid(entity) || !selected.contains(id(entity.getType()))) continue;
 			double distance = mc.player.distanceToSqr(entity);
 			if (distance > maxDistanceSq) continue;
-			Candidate candidate = new Candidate((LivingEntity) entity, distance);
-			if (nearest.size() < limit) nearest.add(candidate);
-			else if (distance < nearest.peek().distanceSq) { nearest.poll(); nearest.add(candidate); }
+			LivingEntity living = (LivingEntity) entity;
+			if (nearest.size() < limit) nearest.add(living);
+			else if (distance < selectionDistanceSquared(nearest.peek())) {
+				nearest.poll();
+				nearest.add(living);
+			}
 		}
-		ArrayList<Candidate> ordered = new ArrayList<>(nearest);
-		ordered.sort(Comparator.comparingDouble(Candidate::distanceSq));
+		ordered.addAll(nearest);
+		ordered.sort(Comparator.comparingDouble(this::selectionDistanceSquared));
 		Vec3 tracerStart = RenderUtils.getCameraPos().add(mc.player.getViewVector(event.delta).scale(0.12D));
-		for (Candidate candidate : ordered) render(candidate.entity, event.delta, tracerStart);
+		for (LivingEntity entity : ordered) render(entity, event.delta, tracerStart);
+		nearest.clear();
+		ordered.clear();
 	}
 
 	private void render(LivingEntity entity, float delta, Vec3 tracerStart) {
@@ -108,10 +121,22 @@ public final class MobESP extends Module implements GameRenderListener, ConfigSt
 	}
 
 	public List<EntityType<?>> selectableTypes() {
-		return BuiltInRegistries.ENTITY_TYPE.stream()
-				.filter(type -> SpawnEggItem.byId(type).isPresent())
-				.sorted(Comparator.comparing(type -> type.getDescription().getString(), String.CASE_INSENSITIVE_ORDER))
-				.toList();
+		if (selectableTypes != null) return selectableTypes;
+		if (mc.level == null) return List.of();
+		ArrayList<EntityType<?>> livingTypes = new ArrayList<>();
+		for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
+			if (type == EntityTypes.PLAYER || type == EntityTypes.ARMOR_STAND) continue;
+			try {
+				Entity entity = type.create(mc.level, EntitySpawnReason.LOAD);
+				if (entity instanceof LivingEntity) livingTypes.add(type);
+			} catch (RuntimeException ignored) {
+				// Some special-purpose entity factories require server-only context.
+			}
+		}
+		livingTypes.sort(Comparator.comparing(
+				type -> type.getDescription().getString(), String.CASE_INSENSITIVE_ORDER));
+		selectableTypes = List.copyOf(livingTypes);
+		return selectableTypes;
 	}
 	public boolean isSelected(EntityType<?> type) { return selected.contains(id(type)); }
 	public void toggle(EntityType<?> type) {
@@ -188,5 +213,18 @@ public final class MobESP extends Module implements GameRenderListener, ConfigSt
 	}
 
 	public static String id(EntityType<?> type) { return BuiltInRegistries.ENTITY_TYPE.getKey(type).toString(); }
-	private record Candidate(LivingEntity entity, double distanceSq) {}
+
+	private double selectionDistanceSquared(LivingEntity entity) {
+		double dx = selectionOrigin.x - entity.getX();
+		double dy = selectionOrigin.y - entity.getY();
+		double dz = selectionOrigin.z - entity.getZ();
+		return dx * dx + dy * dy + dz * dz;
+	}
+
+	@Override
+	public void resetWorldState() {
+		nearest.clear();
+		ordered.clear();
+		selectionOrigin = Vec3.ZERO;
+	}
 }

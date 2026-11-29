@@ -4,6 +4,7 @@ import dev.lvstrng.argon.event.events.PacketReceiveListener;
 import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.modules.combat.velocity.JumpResetVelocityMode;
 import dev.lvstrng.argon.module.modules.combat.velocity.LagVelocityMode;
 import dev.lvstrng.argon.module.modules.combat.velocity.ModifyVelocityMode;
@@ -18,7 +19,7 @@ import java.util.Map;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 
 /** LiquidBounce-inspired knockback modes implemented on Ghostor's packet/tick bus. */
-public final class Velocity extends Module implements PacketReceiveListener, TickListener {
+public final class Velocity extends Module implements PacketReceiveListener, TickListener, WorldStateResettable {
 	public enum Mode { Modify, Lag, Reversal, Strafe, JumpReset }
 
 	private static Velocity instance;
@@ -28,10 +29,12 @@ public final class Velocity extends Module implements PacketReceiveListener, Tic
 	private final Map<Mode, VelocityModeHandler> handlers = new EnumMap<>(Mode.class);
 	private VelocityModeHandler activeHandler;
 	private volatile int pausedTicks;
+	private volatile boolean acceptingPackets;
+	private volatile long lifecycleGeneration;
 
 	public Velocity() {
 		super(EncryptedString.of("Velocity"),
-				EncryptedString.of("Modifies incoming knockback behavior"), -1, Category.COMBAT);
+				EncryptedString.of("Changes knockback in singleplayer. Multiplayer uses normal knockback."), -1, Category.COMBAT);
 		addSettings(mode, correctionPause);
 		register(Mode.Modify, new ModifyVelocityMode(() -> mode.isMode(Mode.Modify)));
 		register(Mode.Lag, new LagVelocityMode(() -> mode.isMode(Mode.Lag)));
@@ -48,17 +51,21 @@ public final class Velocity extends Module implements PacketReceiveListener, Tic
 	}
 
 	@Override
-	public void onEnable() {
+	public synchronized void onEnable() {
 		pausedTicks = 0;
 		syncMode();
 		activeHandler.reset(false);
+		lifecycleGeneration++;
+		acceptingPackets = true;
 		eventManager.add(PacketReceiveListener.class, this, 900);
 		eventManager.add(TickListener.class, this);
 		super.onEnable();
 	}
 
 	@Override
-	public void onDisable() {
+	public synchronized void onDisable() {
+		acceptingPackets = false;
+		lifecycleGeneration++;
 		eventManager.remove(PacketReceiveListener.class, this);
 		eventManager.remove(TickListener.class, this);
 		for (VelocityModeHandler handler : handlers.values()) handler.reset(true);
@@ -68,18 +75,25 @@ public final class Velocity extends Module implements PacketReceiveListener, Tic
 
 	@Override
 	public void onPacketReceive(PacketReceiveEvent event) {
-		if (event.isCancelled() || mc.player == null || mc.level == null) return;
-		syncMode();
-		if (event.packet instanceof ClientboundPlayerPositionPacket) {
-			pausedTicks = correctionPause.getValueInt();
-			activeHandler.reset(true);
-			return;
+		long generation = lifecycleGeneration;
+		synchronized (this) {
+			if (!acceptingPackets || generation != lifecycleGeneration || event.isCancelled()
+					|| mc.player == null || mc.level == null || !mc.isLocalServer()) return;
+			syncMode();
+			if (event.packet instanceof ClientboundPlayerPositionPacket) {
+				pausedTicks = correctionPause.getValueInt();
+				// A correction invalidates the pre-correction delayed movement context.
+				// Replaying it here can immediately fight the accepted server position.
+				activeHandler.reset(false);
+				return;
+			}
+			if (pausedTicks <= 0) activeHandler.onPacket(event);
 		}
-		if (pausedTicks <= 0) activeHandler.onPacket(event);
 	}
 
 	@Override
-	public void onTick() {
+	public synchronized void onTick() {
+		if (!acceptingPackets || !mc.isLocalServer()) return;
 		if (mc.player == null || mc.level == null || !mc.player.isAlive()) {
 			for (VelocityModeHandler handler : handlers.values()) handler.reset(false);
 			return;
@@ -100,7 +114,17 @@ public final class Velocity extends Module implements PacketReceiveListener, Tic
 	public static void onWorldChanged() {
 		Velocity module = instance;
 		if (module == null) return;
-		for (VelocityModeHandler handler : module.handlers.values()) handler.reset(false);
-		module.pausedTicks = 0;
+		synchronized (module) {
+			module.lifecycleGeneration++;
+			for (VelocityModeHandler handler : module.handlers.values()) handler.reset(false);
+			module.pausedTicks = 0;
+		}
+	}
+
+	@Override
+	public synchronized void resetWorldState() {
+		lifecycleGeneration++;
+		for (VelocityModeHandler handler : handlers.values()) handler.reset(false);
+		pausedTicks = 0;
 	}
 }

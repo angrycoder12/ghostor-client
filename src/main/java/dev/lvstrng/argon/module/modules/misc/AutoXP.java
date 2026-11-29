@@ -4,22 +4,19 @@ import dev.lvstrng.argon.event.events.ItemUseListener;
 import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
-import dev.lvstrng.argon.module.setting.BooleanSetting;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
 import dev.lvstrng.argon.utils.MathUtils;
-import dev.lvstrng.argon.utils.MouseSimulation;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.item.Items;
 import org.lwjgl.glfw.GLFW;
 
-public final class AutoXP extends Module implements TickListener, ItemUseListener {
+public final class AutoXP extends Module implements TickListener, ItemUseListener, WorldStateResettable {
 	private final NumberSetting delay = new NumberSetting(EncryptedString.of("Delay"), 0, 20, 0, 1);
 	private final NumberSetting chance = new NumberSetting(EncryptedString.of("Chance"), 0, 100, 100, 1)
 			.setDescription(EncryptedString.of("Randomization"));
-	private final BooleanSetting clickSimulation = new BooleanSetting(EncryptedString.of("Click Simulation"), false)
-			.setDescription(EncryptedString.of("Makes the CPS hud think you're legit"));
 	int clock;
 
 	public AutoXP() {
@@ -27,7 +24,7 @@ public final class AutoXP extends Module implements TickListener, ItemUseListene
 				EncryptedString.of("Automatically throws XP bottles for you"),
 				-1,
 				Category.MISC);
-		addSettings(delay, chance, clickSimulation);
+		addSettings(delay, chance);
 	}
 
 	@Override
@@ -43,11 +40,19 @@ public final class AutoXP extends Module implements TickListener, ItemUseListene
 	public void onDisable() {
 		eventManager.remove(TickListener.class, this);
 		eventManager.remove(ItemUseListener.class, this);
+		clock = 0;
 		super.onDisable();
 	}
 
 	@Override
+	public void resetWorldState() {
+		clock = 0;
+	}
+
+	@Override
 	public void onTick() {
+		if (mc.player == null || mc.level == null || mc.gameMode == null)
+			return;
 		if (mc.gui.screen() != null)
 			return;
 
@@ -65,9 +70,6 @@ public final class AutoXP extends Module implements TickListener, ItemUseListene
 			clock--;
 
 		if (!dontThrow && randomInt <= chance.getValueInt()) {
-			if (clickSimulation.getValue())
-				MouseSimulation.mouseClick(GLFW.GLFW_MOUSE_BUTTON_RIGHT);
-
 			InteractionResult result = mc.gameMode.useItem(mc.player, InteractionHand.MAIN_HAND);
 			if (result.consumesAction()) mc.player.swing(InteractionHand.MAIN_HAND);
 
@@ -77,7 +79,7 @@ public final class AutoXP extends Module implements TickListener, ItemUseListene
 
 	@Override
 	public void onItemUse(ItemUseEvent event) {
-		if (mc.player.getMainHandItem().getItem() == Items.EXPERIENCE_BOTTLE) {
+		if (mc.player != null && mc.player.getMainHandItem().getItem() == Items.EXPERIENCE_BOTTLE) {
 			event.cancel();
 		}
 	}

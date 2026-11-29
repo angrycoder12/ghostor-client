@@ -4,20 +4,11 @@ import com.mojang.blaze3d.platform.Window;
 import dev.lvstrng.argon.Argon;
 import dev.lvstrng.argon.event.EventManager;
 import dev.lvstrng.argon.event.events.*;
-import dev.lvstrng.argon.utils.MouseSimulation;
-import dev.lvstrng.argon.module.modules.combat.AutoGap;
-import dev.lvstrng.argon.module.modules.combat.Backtrack;
-import dev.lvstrng.argon.module.modules.combat.Velocity;
-import dev.lvstrng.argon.module.modules.blatant.BoatFly;
-import dev.lvstrng.argon.module.modules.blatant.Fly;
-import dev.lvstrng.argon.module.modules.misc.Freecam;
-import dev.lvstrng.argon.module.modules.misc.AntiBot;
 import dev.lvstrng.argon.module.modules.render.BlockESP;
-import dev.lvstrng.argon.module.modules.render.TargetHud;
+import dev.lvstrng.argon.world.WorldDiscoveryDatabase;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import org.jetbrains.annotations.Nullable;
-import org.lwjgl.glfw.GLFW;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -29,16 +20,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(Minecraft.class)
 public class MinecraftClientMixin {
 	@Inject(method = "setLevel", at = @At("HEAD"))
-	private void ghostor$clearFreecamWorldState(ClientLevel newLevel, CallbackInfo ci) {
-		AutoGap.onWorldChanged();
-		Backtrack.onWorldChanged();
-		Fly.onWorldChanged();
-		BoatFly.onWorldChanged();
-		Velocity.onWorldChanged();
-		Freecam.onWorldChanged();
-		BlockESP.onWorldChanged();
-		TargetHud.onWorldChanged();
-		AntiBot.onWorldChanged();
+	private void ghostor$resetWorldState(ClientLevel newLevel, CallbackInfo ci) {
+		if (Argon.INSTANCE != null && Argon.INSTANCE.getModuleManager() != null) {
+			Argon.INSTANCE.getModuleManager().resetWorldState();
+			if (Argon.INSTANCE.rotatorManager != null) Argon.INSTANCE.rotatorManager.resetWorldState();
+		}
 	}
 
 	@Shadow
@@ -53,9 +39,11 @@ public class MinecraftClientMixin {
 	private void onTick(CallbackInfo ci) {
 		if (level != null) {
 			Argon.INSTANCE.getConfigManager().applyActiveWhenWorldReady();
+			Argon.INSTANCE.getActionCoordinator().beginTick();
 			TickListener.TickEvent event = new TickListener.TickEvent();
 
 			EventManager.fire(event);
+			Argon.INSTANCE.getActionCoordinator().commitTickActions();
 		}
 	}
 
@@ -70,11 +58,6 @@ public class MinecraftClientMixin {
 
 		EventManager.fire(event);
 		if (event.isCancelled()) ci.cancel();
-
-		if (MouseSimulation.isMouseButtonPressed(GLFW.GLFW_MOUSE_BUTTON_RIGHT)) {
-			MouseSimulation.mouseButtons.put(GLFW.GLFW_MOUSE_BUTTON_RIGHT, false);
-			ci.cancel();
-		}
 	}
 
 	@Inject(method = "startAttack", at = @At("HEAD"), cancellable = true)
@@ -83,29 +66,21 @@ public class MinecraftClientMixin {
 
 		EventManager.fire(event);
 		if (event.isCancelled()) cir.setReturnValue(false);
-
-		if (MouseSimulation.isMouseButtonPressed(GLFW.GLFW_MOUSE_BUTTON_1)) {
-			MouseSimulation.mouseButtons.put(GLFW.GLFW_MOUSE_BUTTON_1, false);
-			cir.setReturnValue(false);
-		}
 	}
 
 	@Inject(method = "continueAttack", at = @At("HEAD"), cancellable = true)
 	private void onBlockBreaking(boolean breaking, CallbackInfo ci) {
+		if (!breaking) return; // Vanilla must release any active mining operation.
 		BlockBreakingListener.BlockBreakingEvent event = new BlockBreakingListener.BlockBreakingEvent();
 
 		EventManager.fire(event);
 		if (event.isCancelled()) ci.cancel();
-
-		if (MouseSimulation.isMouseButtonPressed(GLFW.GLFW_MOUSE_BUTTON_1)) {
-			MouseSimulation.mouseButtons.put(GLFW.GLFW_MOUSE_BUTTON_1, false);
-			ci.cancel();
-		}
 	}
 
 	@Inject(method = "close", at = @At("HEAD"))
 	private void onClose(CallbackInfo ci) {
 		BlockESP.onClientClosing();
+		WorldDiscoveryDatabase.get().flushNow();
 		Argon.INSTANCE.getConfigManager().shutdown();
 	}
 }

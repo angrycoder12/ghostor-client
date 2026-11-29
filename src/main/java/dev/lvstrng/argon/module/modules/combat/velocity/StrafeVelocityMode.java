@@ -17,15 +17,28 @@ public final class StrafeVelocityMode implements VelocityModeHandler {
 	private final List<Setting<?>> settings;
 	private int ticks = -1;
 	private boolean active;
+	private boolean leftGround;
+	private int activeAge;
 	public StrafeVelocityMode(BooleanSupplier visible) {
 		settings = List.of(delay.visibleWhen(visible), strength.visibleWhen(visible), untilGround.visibleWhen(visible));
 	}
 	@Override public List<Setting<?>> settings() { return settings; }
-	@Override public void onPacket(PacketReceiveEvent event) { if (VelocityPacketUtil.isLocalVelocity(event.packet)) ticks = 0; }
+	@Override public void onPacket(PacketReceiveEvent event) {
+		if (VelocityPacketUtil.isLocalVelocity(event.packet)) {
+			ticks = 0;
+			leftGround = false;
+			activeAge = 0;
+		}
+	}
 	@Override public void onTick() {
 		if (ticks >= 0 && ticks++ >= delay.getValueInt()) { ticks = -1; active = true; }
 		if (!active) return;
-		if (untilGround.getValue() && Argon.mc.player.onGround()) { active = false; return; }
+		activeAge++;
+		if (untilGround.getValue()) {
+			if (!Argon.mc.player.onGround()) leftGround = true;
+			else if (leftGround) { active = false; leftGround = false; return; }
+			else if (activeAge > 3) { active = false; return; }
+		}
 		Vec2 input = Argon.mc.player.input.getMoveVector();
 		if (input.lengthSquared() < 1.0E-4F) { if (!untilGround.getValue()) active = false; return; }
 		Vec3 motion = Argon.mc.player.getDeltaMovement();
@@ -37,5 +50,5 @@ public final class StrafeVelocityMode implements VelocityModeHandler {
 		if (length > 1.0E-5D) Argon.mc.player.setDeltaMovement(x / length * speed, motion.y, z / length * speed);
 		if (!untilGround.getValue()) active = false;
 	}
-	@Override public void reset(boolean flush) { ticks = -1; active = false; }
+	@Override public void reset(boolean flush) { ticks = -1; active = false; leftGround = false; activeAge = 0; }
 }

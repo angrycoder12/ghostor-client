@@ -48,74 +48,33 @@ public final class AutoPotRefill extends Module implements TickListener {
 
 	@Override
 	public void onTick() {
-		if (mc.gui.screen() instanceof InventoryScreen inventoryScreen) {
-			if (mode.isMode(Mode.Hover)) {
-				Slot focusedSlot = ((HandledScreenMixin) inventoryScreen).getHoveredSlot();
-
-				if (focusedSlot == null)
-					return;
-
-				Inventory inventory = mc.player.getInventory();
-
-				int emptySlot = -1;
-				for (int i = 0; i <= 8; i++) {
-					if (inventory.getItem(i).isEmpty()) {
-						emptySlot = i;
-						break;
-					}
-				}
-
-				if (emptySlot == -1)
-					return;
-
-				if (InventoryUtils.isThatSplash(MobEffects.INSTANT_HEALTH.value(), 1, 1, focusedSlot.getItem())) {
-					if (clock < delay.getValueInt()) {
-						clock++;
-						return;
-					}
-
-					mc.gameMode.handleContainerInput(
-							inventoryScreen.getMenu().containerId,
-							focusedSlot.getContainerSlot(),
-							emptySlot,
-							ContainerInput.SWAP,
-							mc.player);
-
-					clock = 0;
-				}
+		if (mc.player == null || mc.gameMode == null || !(mc.gui.screen() instanceof InventoryScreen inventoryScreen)) {
+			clock = 0;
+			return;
+		}
+		Inventory inventory = mc.player.getInventory();
+		int menuSlot;
+		if (mode.isMode(Mode.Hover)) {
+			Slot hovered = ((HandledScreenMixin) inventoryScreen).getHoveredSlot();
+			if (hovered == null || hovered.container != inventory || hovered.getContainerSlot() < 9
+					|| hovered.getContainerSlot() > 35
+					|| !InventoryUtils.isThatSplash(MobEffects.INSTANT_HEALTH.value(), 1, 1, hovered.getItem())) return;
+			menuSlot = hovered.index;
+		} else {
+			int inventorySlot = InventoryUtils.findPot(MobEffects.INSTANT_HEALTH.value(), 1, 1);
+			menuSlot = InventoryUtils.inventoryIndexToMenuSlot(inventorySlot);
+		}
+		if (menuSlot < 0) return;
+		for (int hotbarSlot = 0; hotbarSlot < 9; hotbarSlot++) {
+			if (!inventory.getItem(hotbarSlot).isEmpty()) continue;
+			if (clock < delay.getValueInt()) {
+				clock++;
+				return;
 			}
-
-			if (mode.isMode(Mode.Auto)) {
-				int slot = InventoryUtils.findPot(MobEffects.INSTANT_HEALTH.value(), 1, 1);
-
-				if (slot != -1) {
-					Inventory inventory = mc.player.getInventory();
-
-					int emptySlot = -1;
-					for (int i = 0; i <= 8; i++) {
-						if (inventory.getItem(i).isEmpty()) {
-							emptySlot = i;
-							break;
-						}
-					}
-
-					if (emptySlot == -1) return;
-
-					if (clock < delay.getValueInt()) {
-						clock++;
-						return;
-					}
-
-					mc.gameMode.handleContainerInput(
-							inventoryScreen.getMenu().containerId,
-							slot,
-							emptySlot,
-							ContainerInput.SWAP,
-							mc.player);
-
-					clock = 0;
-				}
-			}
+			mc.gameMode.handleContainerInput(inventoryScreen.getMenu().containerId, menuSlot,
+					hotbarSlot, ContainerInput.SWAP, mc.player);
+			clock = 0;
+			return;
 		}
 	}
 }

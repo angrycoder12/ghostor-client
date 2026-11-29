@@ -12,7 +12,10 @@ public interface AttackListener extends Listener {
 
 		@Override
 		public void fire(ArrayList<AttackListener> listeners) {
-			listeners.forEach(e -> e.onAttack(this));
+			for (AttackListener listener : listeners) {
+				if (isCancelled()) break;
+				listener.onAttack(this);
+			}
 		}
 
 		@Override

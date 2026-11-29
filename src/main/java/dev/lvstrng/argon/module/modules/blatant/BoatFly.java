@@ -3,6 +3,7 @@ package dev.lvstrng.argon.module.modules.blatant;
 import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
@@ -12,7 +13,7 @@ import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
 import net.minecraft.world.phys.Vec3;
 
 /** Lets the locally controlled boat fly using the player's normal movement keys. */
-public final class BoatFly extends Module implements TickListener {
+public final class BoatFly extends Module implements TickListener, WorldStateResettable {
 	private static BoatFly instance;
 
 	private final NumberSetting horizontalSpeed = new NumberSetting(
@@ -100,6 +101,12 @@ public final class BoatFly extends Module implements TickListener {
 			instance.releaseBoat();
 			instance.observedLevel = null;
 		}
+	}
+
+	@Override
+	public void resetWorldState() {
+		releaseBoat();
+		observedLevel = null;
 	}
 
 	private int keyDown(net.minecraft.client.KeyMapping key) {

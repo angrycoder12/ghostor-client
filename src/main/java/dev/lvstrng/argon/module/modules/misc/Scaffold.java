@@ -1,5 +1,6 @@
 package dev.lvstrng.argon.module.modules.misc;
 
+import dev.lvstrng.argon.Argon;
 import dev.lvstrng.argon.event.events.GameRenderListener;
 import dev.lvstrng.argon.event.events.HudListener;
 import dev.lvstrng.argon.event.events.MouseUpdateListener;
@@ -7,6 +8,7 @@ import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.imixin.IKeyBinding;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
@@ -14,6 +16,13 @@ import dev.lvstrng.argon.utils.InventoryUtils;
 import dev.lvstrng.argon.utils.PlacementUtils;
 import dev.lvstrng.argon.utils.RenderUtils;
 import dev.lvstrng.argon.utils.WorldUtils;
+import dev.lvstrng.argon.utils.action.ActionCoordinator.InputKey;
+import dev.lvstrng.argon.utils.action.ActionCoordinator.RotationMode;
+import dev.lvstrng.argon.utils.action.ActionCoordinator.UseMode;
+import dev.lvstrng.argon.utils.action.ActionLifetime;
+import dev.lvstrng.argon.utils.action.ActionPriorities;
+import dev.lvstrng.argon.utils.action.ActionType;
+import dev.lvstrng.argon.utils.rotation.Rotation;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
@@ -36,7 +45,7 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 
-public final class Scaffold extends Module implements TickListener, HudListener, GameRenderListener, MouseUpdateListener {
+public final class Scaffold extends Module implements TickListener, HudListener, GameRenderListener, MouseUpdateListener, WorldStateResettable {
 	/* Keep this setting order stable: profiles save module settings by index. */
 	private final BooleanSetting shift = new BooleanSetting(EncryptedString.of("Shift"), true);
 	private final NumberSetting rotationSpeed = new NumberSetting(
@@ -164,6 +173,14 @@ public final class Scaffold extends Module implements TickListener, HudListener,
 		restoreOriginalSlot();
 		resetState();
 		super.onDisable();
+	}
+
+	@Override
+	public void resetWorldState() {
+		stopForwardPov(observedPlayer == mc.player && observedLevel == mc.level);
+		restoreForcedInput();
+		restoreOriginalSlot();
+		resetState();
 	}
 
 	@Override
@@ -370,10 +387,12 @@ public final class Scaffold extends Module implements TickListener, HudListener,
 			return false;
 		}
 
-		InventoryUtils.setInvSlot(bestSlot);
+		Argon.INSTANCE.getActionCoordinator().requestHotbar(this, bestSlot,
+				ActionPriorities.PLACEMENT, ActionLifetime.TIMED, 2,
+				"Scaffold block slot");
 		moduleSelectedSlot = bestSlot;
 		clearPendingSwitch();
-		return isUsableBlock(mc.player.getMainHandItem());
+		return false;
 	}
 
 	private void clearPendingSwitch() {
@@ -682,7 +701,8 @@ public final class Scaffold extends Module implements TickListener, HudListener,
 		if (synchronizePlayer && mc.player != null) {
 			forwardPovRealYaw = forwardPovViewYaw;
 			forwardPovRealPitch = forwardPovViewPitch;
-			applyForwardPovRealRotation();
+			mc.player.setYRot(forwardPovViewYaw);
+			mc.player.setXRot(forwardPovViewPitch);
 		}
 		forwardPovActive = false;
 		forwardPovReturning = false;
@@ -702,8 +722,10 @@ public final class Scaffold extends Module implements TickListener, HudListener,
 		if (mc.player == null) {
 			return;
 		}
-		mc.player.setYRot(forwardPovRealYaw);
-		mc.player.setXRot(forwardPovRealPitch);
+		Argon.INSTANCE.getActionCoordinator().requestRotation(this,
+				new Rotation(forwardPovRealYaw, forwardPovRealPitch), RotationMode.VISIBLE,
+				ActionPriorities.PLACEMENT, ActionLifetime.TIMED, 2,
+				"Scaffold forward-POV bridge aim");
 	}
 
 	private void applyForwardPovMovement() {
@@ -720,10 +742,10 @@ public final class Scaffold extends Module implements TickListener, HudListener,
 				&& Math.abs(Mth.wrapDegrees(bridgeHeadingYaw - forwardPovRealYaw))
 				<= FORWARD_MOVEMENT_YAW_TOLERANCE;
 		if (!alignedForBackwardBridge) {
-			mc.options.keyUp.setDown(false);
-			mc.options.keyDown.setDown(false);
-			mc.options.keyLeft.setDown(false);
-			mc.options.keyRight.setDown(false);
+			requestMovementKey(InputKey.FORWARD, false);
+			requestMovementKey(InputKey.BACKWARD, false);
+			requestMovementKey(InputKey.LEFT, false);
+			requestMovementKey(InputKey.RIGHT, false);
 			forwardMovementRemapped = true;
 			return;
 		}
@@ -733,10 +755,10 @@ public final class Scaffold extends Module implements TickListener, HudListener,
 		boolean physicalBackward = ((IKeyBinding) mc.options.keyDown).isActuallyPressed();
 		boolean physicalLeft = ((IKeyBinding) mc.options.keyLeft).isActuallyPressed();
 		boolean physicalRight = ((IKeyBinding) mc.options.keyRight).isActuallyPressed();
-		mc.options.keyUp.setDown(physicalBackward);
-		mc.options.keyDown.setDown(physicalForward && !blockingBackward);
-		mc.options.keyLeft.setDown(physicalRight);
-		mc.options.keyRight.setDown(physicalLeft);
+		requestMovementKey(InputKey.FORWARD, physicalBackward);
+		requestMovementKey(InputKey.BACKWARD, physicalForward && !blockingBackward);
+		requestMovementKey(InputKey.LEFT, physicalRight);
+		requestMovementKey(InputKey.RIGHT, physicalLeft);
 		forwardMovementRemapped = true;
 	}
 
@@ -744,10 +766,7 @@ public final class Scaffold extends Module implements TickListener, HudListener,
 		if (!forwardMovementRemapped) {
 			return;
 		}
-		((IKeyBinding) mc.options.keyUp).resetPressed();
-		((IKeyBinding) mc.options.keyDown).resetPressed();
-		((IKeyBinding) mc.options.keyLeft).resetPressed();
-		((IKeyBinding) mc.options.keyRight).resetPressed();
+		Argon.INSTANCE.getActionCoordinator().release(this, ActionType.INPUT);
 		forwardMovementRemapped = false;
 	}
 
@@ -792,8 +811,10 @@ public final class Scaffold extends Module implements TickListener, HudListener,
 		} else {
 			float boundedYawOffset = Mth.clamp(Mth.wrapDegrees(yaw - bridgeHeadingYaw),
 					-MAX_HORIZONTAL_AIM_CORRECTION, MAX_HORIZONTAL_AIM_CORRECTION);
-			mc.player.setYRot(bridgeHeadingYaw + boundedYawOffset);
-			mc.player.setXRot(pitch);
+			Argon.INSTANCE.getActionCoordinator().requestRotation(this,
+					new Rotation(bridgeHeadingYaw + boundedYawOffset, pitch), RotationMode.VISIBLE,
+					ActionPriorities.PLACEMENT, ActionLifetime.TIMED, 2,
+					"Scaffold support-face aim");
 		}
 	}
 
@@ -867,8 +888,12 @@ public final class Scaffold extends Module implements TickListener, HudListener,
 			clearForwardAimConfirmation();
 		}
 
+		BlockPos requestedTarget = targetBlock;
+		Argon.INSTANCE.getActionCoordinator().requestUse(this, InteractionHand.MAIN_HAND,
+				UseMode.SINGLE, ActionPriorities.PLACEMENT, ActionLifetime.CURRENT_TICK, 1,
+				"Scaffold block placement", true, false, () -> {
 		InteractionResult result = mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, hit);
-		if (result.consumesAction()) {
+		if (result.consumesAction() && requestedTarget.equals(targetBlock)) {
 			BlockPos placed = targetBlock;
 			if (forwardPovActive) {
 				forwardPovPlacedBlocks.add(placed);
@@ -883,6 +908,8 @@ public final class Scaffold extends Module implements TickListener, HudListener,
 			edgeEngaged = false;
 			clearPlacementTarget();
 		}
+		return result.consumesAction();
+		});
 	}
 
 	private BlockHitResult getPlacementHit() {
@@ -905,7 +932,9 @@ public final class Scaffold extends Module implements TickListener, HudListener,
 
 	private void setSneak(boolean shouldSneak) {
 		forcingSneak = shouldSneak;
-		mc.options.keyShift.setDown(shouldSneak || isSneakPhysicallyHeld());
+		Argon.INSTANCE.getActionCoordinator().requestInput(this, InputKey.SNEAK, shouldSneak,
+				false, ActionPriorities.PLACEMENT, ActionLifetime.TIMED, 2,
+				"Scaffold edge safety");
 	}
 
 	private boolean isSneakPhysicallyHeld() {
@@ -915,7 +944,9 @@ public final class Scaffold extends Module implements TickListener, HudListener,
 	private void setBackwardBlocked(boolean blocked) {
 		if (blocked) {
 			/* Logical backward is keyDown in both modes; W is remapped to it in forward POV. */
-			mc.options.keyDown.setDown(false);
+			Argon.INSTANCE.getActionCoordinator().requestInput(this, InputKey.BACKWARD, false,
+					true, ActionPriorities.PLACEMENT, ActionLifetime.TIMED, 2,
+					"Scaffold blocks unsafe backward step");
 			blockingBackward = true;
 		} else {
 			if (blockingBackward) {
@@ -923,26 +954,26 @@ public final class Scaffold extends Module implements TickListener, HudListener,
 				if (isForwardPovEngaged()) {
 					applyForwardPovMovement();
 				} else {
-					((IKeyBinding) mc.options.keyDown).resetPressed();
+					Argon.INSTANCE.getActionCoordinator().releaseInput(this, InputKey.BACKWARD);
 				}
 			}
 		}
 	}
 
 	private void restoreForcedInput() {
-		if (forcingSneak) {
-			((IKeyBinding) mc.options.keyShift).resetPressed();
-			forcingSneak = false;
-		}
+		forcingSneak = false;
 		setBackwardBlocked(false);
+		Argon.INSTANCE.getActionCoordinator().release(this, ActionType.INPUT);
 	}
 
 	private void restoreOriginalSlot() {
-		if (mc.player != null && originalSlot >= 0 && originalSlot < 9
-				&& moduleSelectedSlot >= 0
-				&& mc.player.getInventory().getSelectedSlot() == moduleSelectedSlot) {
-			InventoryUtils.setInvSlot(originalSlot);
-		}
+		Argon.INSTANCE.getActionCoordinator().release(this, ActionType.HOTBAR);
+	}
+
+	private void requestMovementKey(InputKey key, boolean pressed) {
+		Argon.INSTANCE.getActionCoordinator().requestInput(this, key, pressed, true,
+				ActionPriorities.PLACEMENT, ActionLifetime.TIMED, 2,
+				"Scaffold forward-POV input remap");
 	}
 
 	private void clearPlacementTarget() {

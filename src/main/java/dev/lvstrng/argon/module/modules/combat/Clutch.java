@@ -1,9 +1,18 @@
 package dev.lvstrng.argon.module.modules.combat;
 
+import dev.lvstrng.argon.Argon;
+import dev.lvstrng.argon.utils.action.ActionCoordinator;
+import dev.lvstrng.argon.utils.action.ActionPriorities;
+import dev.lvstrng.argon.utils.action.ActionLifetime;
+import dev.lvstrng.argon.utils.rotation.Rotation;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 import dev.lvstrng.argon.event.events.TickListener;
-import dev.lvstrng.argon.imixin.IKeyBinding;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
 import dev.lvstrng.argon.utils.PlacementUtils;
@@ -11,14 +20,11 @@ import dev.lvstrng.argon.utils.WorldUtils;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 
-public final class Clutch extends Module implements TickListener {
+public final class Clutch extends Module implements TickListener, WorldStateResettable {
 	private final BooleanSetting onlySword = new BooleanSetting(
 			EncryptedString.of("Only sword"), true);
 
-	private boolean holdingUse;
-	private long lastHitAt;
 	private long lastPlaceAt;
-	private float lastHealth = 20.0F;
 	private LocalPlayer observedPlayer;
 
 	public Clutch() {
@@ -39,8 +45,6 @@ public final class Clutch extends Module implements TickListener {
 	@Override
 	public void onDisable() {
 		eventManager.remove(TickListener.class, this);
-		releaseUse();
-		lastHitAt = 0L;
 		lastPlaceAt = 0L;
 		observedPlayer = null;
 		super.onDisable();
@@ -49,9 +53,7 @@ public final class Clutch extends Module implements TickListener {
 	@Override
 	public void onTick() {
 		if (mc.player == null || mc.level == null || mc.gui.screen() != null) {
-			releaseUse();
 			observedPlayer = null;
-			lastHitAt = 0L;
 			return;
 		}
 
@@ -59,44 +61,20 @@ public final class Clutch extends Module implements TickListener {
 			resetForPlayer();
 		}
 
-		float health = mc.player.getHealth();
-		if (health < lastHealth) {
-			lastHitAt = System.currentTimeMillis();
-		}
-		lastHealth = health;
-
 		if (!shouldClutch()) {
-			releaseUse();
 			return;
 		}
 
-		if (!onlySword.getValue() || WorldUtils.isSword(mc.player.getMainHandItem())) {
-			holdUse();
-		} else {
-			releaseUse();
-		}
+		if (onlySword.getValue() && !WorldUtils.isSword(mc.player.getMainHandItem()))
+			return;
 		placeBlockUnder();
 	}
 
 	private boolean shouldClutch() {
 		return mc.player.isAlive()
-				&& System.currentTimeMillis() - lastHitAt <= 2000L
 				&& !mc.player.onGround()
+				&& mc.player.fallDistance >= 3.0F
 				&& mc.player.getDeltaMovement().y < -0.05D;
-	}
-
-	private void holdUse() {
-		if (!holdingUse) {
-			mc.options.keyUse.setDown(true);
-			holdingUse = true;
-		}
-	}
-
-	private void releaseUse() {
-		if (holdingUse) {
-			((IKeyBinding) mc.options.keyUse).resetPressed();
-			holdingUse = false;
-		}
 	}
 
 	private void placeBlockUnder() {
@@ -117,16 +95,29 @@ public final class Clutch extends Module implements TickListener {
 		}
 
 		float[] rotations = PlacementUtils.rotations(target);
-		if (PlacementUtils.place(target, slot, rotations[0], rotations[1])) {
-			lastPlaceAt = now;
-		}
+		var coordinator = Argon.INSTANCE.getActionCoordinator();
+		coordinator.requestHotbar(this, slot, ActionPriorities.LIFE_SAVING, ActionLifetime.CURRENT_TICK, 1, "Clutch block");
+		coordinator.requestRotation(this, new Rotation(rotations[0], rotations[1]), ActionCoordinator.RotationMode.SILENT,
+				ActionPriorities.LIFE_SAVING, ActionLifetime.CURRENT_TICK, 1, "Clutch block face");
+		coordinator.requestUse(this, InteractionHand.MAIN_HAND, ActionCoordinator.UseMode.SINGLE,
+				ActionPriorities.LIFE_SAVING, ActionLifetime.CURRENT_TICK, 1, "Clutch placement", true, true, () -> {
+					if (!shouldClutch() || !(mc.player.getMainHandItem().getItem() instanceof BlockItem)
+							|| !target.equals(PlacementUtils.findSupport(under))) return false;
+					var point = Vec3.atCenterOf(target.support()).relative(target.face(), 0.5);
+					if (!WorldUtils.placeBlock(new BlockHitResult(point, target.face(), target.support(), false), true)) return false;
+					lastPlaceAt = now;
+					return true;
+				});
 	}
 
 	private void resetForPlayer() {
 		observedPlayer = mc.player;
-		lastHealth = mc.player == null ? 20.0F : mc.player.getHealth();
-		lastHitAt = 0L;
 		lastPlaceAt = 0L;
-		releaseUse();
+	}
+
+	@Override
+	public void resetWorldState() {
+		observedPlayer = null;
+		lastPlaceAt = 0L;
 	}
 }

@@ -33,7 +33,7 @@ public final class CrystalUtils {
 
 	public static boolean canPlaceCrystalServer(BlockPos pos) {
 		BlockState blockState = mc.level.getBlockState(pos);
-		if (!blockState.is(Blocks.OBSIDIAN) || !blockState.is(Blocks.BEDROCK))
+		if (!blockState.is(Blocks.OBSIDIAN) && !blockState.is(Blocks.BEDROCK))
 			return false;
 
 		BlockPos blockPos = pos.above();

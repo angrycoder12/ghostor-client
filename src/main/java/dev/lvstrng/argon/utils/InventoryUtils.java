@@ -2,7 +2,6 @@ package dev.lvstrng.argon.utils;
 
 import dev.lvstrng.argon.mixin.ClientPlayerInteractionManagerAccessor;
 import net.minecraft.core.component.DataComponents;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.item.*;
 import net.minecraft.world.Container;
 import net.minecraft.world.effect.MobEffect;
@@ -22,6 +21,7 @@ import static dev.lvstrng.argon.Argon.mc;
 public final class InventoryUtils {
 
 	public static void setInvSlot(int slot) {
+		if (mc.player == null || mc.gameMode == null || slot < 0 || slot > 8) return;
 		mc.player.getInventory().setSelectedSlot(slot);
 		((ClientPlayerInteractionManagerAccessor) mc.gameMode).syncSlot();
 	}
@@ -34,7 +34,7 @@ public final class InventoryUtils {
 			if (!item.test(itemStack.getItem()))
 				continue;
 
-			inv.setSelectedSlot(i);
+			setInvSlot(i);
 			return true;
 		}
 
@@ -106,29 +106,22 @@ public final class InventoryUtils {
 
 	public static int findSplash(MobEffect type, int duration, int amplifier) {
 		Inventory inv = mc.player.getInventory();
-		MobEffectInstance potion = new MobEffectInstance(BuiltInRegistries.MOB_EFFECT.wrapAsHolder(type), duration, amplifier);
-
 		for (int i = 0; i < 9; i++) {
-			ItemStack itemStack = inv.getItem(i);
-
-			if (!(itemStack.getItem() instanceof SplashPotionItem))
-				continue;
-
-			//String s = PotionUtil.getPotion(itemStack).getEffects().toString();
-			String s = itemStack.get(DataComponents.POTION_CONTENTS).getAllEffects().toString();
-			if (s.contains(potion.toString())) {
-				return i;
-			}
+			if (isThatSplash(type, duration, amplifier, inv.getItem(i))) return i;
 		}
 
 		return -1;
 	}
 
 	public static boolean isThatSplash(MobEffect type, int duration, int amplifier, ItemStack itemStack) {
-		MobEffectInstance potion = new MobEffectInstance(BuiltInRegistries.MOB_EFFECT.wrapAsHolder(type), duration, amplifier);
-
-		return itemStack.getItem() instanceof SplashPotionItem &&
-				itemStack.get(DataComponents.POTION_CONTENTS).getAllEffects().toString().contains(potion.toString());
+		if (!(itemStack.getItem() instanceof SplashPotionItem)) return false;
+		var contents = itemStack.get(DataComponents.POTION_CONTENTS);
+		if (contents == null) return false;
+		for (MobEffectInstance effect : contents.getAllEffects()) {
+			if (effect.getEffect().value() == type && effect.getAmplifier() == amplifier
+					&& effect.getDuration() == duration) return true;
+		}
+		return false;
 	}
 
 	public static int findTotemSlot() {
@@ -145,7 +138,7 @@ public final class InventoryUtils {
 		int itemIndex = getAxeSlot();
 
 		if (itemIndex != -1) {
-			mc.player.getInventory().setSelectedSlot(itemIndex);
+			setInvSlot(itemIndex);
 			return true;
 		} else return false;
 	}
@@ -165,36 +158,11 @@ public final class InventoryUtils {
 		} else return -1;
 	}
 
-	//effect.minecraft.instant_health
-	//effect.minecraft.strength
-	//effect.minecraft.speed
-	public static int findRandomPot(String potion) {
-		Inventory inventory = mc.player.getInventory();
-		Random random = new Random();
-
-		int slotIndex = random.nextInt(27) + 9;
-		for (int i = 0; i < 27; i++) {
-			int index = (slotIndex + i) % 36;
-			ItemStack itemStack = inventory.getItem(index);
-			if (itemStack.getItem() instanceof SplashPotionItem && (index != 36 || index != 37 || index != 38 || index != 39)) {
-				if (!itemStack.get(DataComponents.POTION_CONTENTS).getAllEffects().toString().contains(potion.toString()))
-					return -1;
-
-				return index;
-			}
-		}
-		return -1;
-	}
-
 	public static int findPot(MobEffect effect, int duration, int amplifier) {
 		assert mc.player != null;
 		Inventory inv = mc.player.getInventory();
-		MobEffectInstance instance = new MobEffectInstance(BuiltInRegistries.MOB_EFFECT.wrapAsHolder(effect), duration, amplifier);
-
-		for (int index = 9; index < 34; index++)
-			if (inv.getItem(index).getItem() instanceof SplashPotionItem)
-				if (inv.getItem(index).get(DataComponents.POTION_CONTENTS).getAllEffects().toString().contains(instance.toString()))
-					return index;
+		for (int index = 9; index < 36; index++)
+			if (isThatSplash(effect, duration, amplifier, inv.getItem(index))) return index;
 
 		return -1;
 	}
@@ -226,5 +194,12 @@ public final class InventoryUtils {
 
 	public static int countItem(Item item) {
 		return countItem(i -> i == item);
+	}
+
+	/** Converts the player's inventory index to the active player-menu slot id. */
+	public static int inventoryIndexToMenuSlot(int inventoryIndex) {
+		if (inventoryIndex >= 0 && inventoryIndex < 9) return 36 + inventoryIndex;
+		if (inventoryIndex >= 9 && inventoryIndex < 36) return inventoryIndex;
+		return -1;
 	}
 }

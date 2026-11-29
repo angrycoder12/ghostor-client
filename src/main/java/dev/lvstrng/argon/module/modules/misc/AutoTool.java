@@ -1,16 +1,21 @@
 package dev.lvstrng.argon.module.modules.misc;
 
+import dev.lvstrng.argon.Argon;
 import dev.lvstrng.argon.event.events.AttackListener;
 import dev.lvstrng.argon.event.events.BlockBreakingListener;
 import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.mixin.MinecraftClientAccessor;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.MinMaxSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
-import dev.lvstrng.argon.utils.InventoryUtils;
+import dev.lvstrng.argon.utils.WorldUtils;
+import dev.lvstrng.argon.utils.action.ActionLifetime;
+import dev.lvstrng.argon.utils.action.ActionPriorities;
+import dev.lvstrng.argon.utils.action.ActionType;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -20,6 +25,7 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.item.ItemStack;
@@ -33,7 +39,7 @@ import net.minecraft.world.phys.HitResult;
 
 import java.util.Optional;
 
-public final class AutoTool extends Module implements TickListener, AttackListener, BlockBreakingListener {
+public final class AutoTool extends Module implements TickListener, AttackListener, BlockBreakingListener, WorldStateResettable {
 	private static final double DAMAGE_EPSILON = 0.0001D;
 	private static final long NANOS_PER_MILLISECOND = 1_000_000L;
 
@@ -94,6 +100,13 @@ public final class AutoTool extends Module implements TickListener, AttackListen
 		clearPendingCombat();
 		trackedLevel = null;
 		super.onDisable();
+	}
+
+	@Override
+	public void resetWorldState() {
+		finishMining();
+		clearPending();
+		trackedLevel = null;
 	}
 
 	@Override
@@ -160,27 +173,11 @@ public final class AutoTool extends Module implements TickListener, AttackListen
 		}
 
 		long now = System.nanoTime();
-		if (pendingCombatEntityId == target.getId() && pendingCombatSlot == bestSlot) {
-			if (now >= combatSwitchAt) {
-				InventoryUtils.setInvSlot(bestSlot);
-				clearPendingCombat();
-				return;
-			}
-
-			event.cancel();
-			return;
+		if (pendingCombatEntityId != target.getId() || pendingCombatSlot != bestSlot) {
+			pendingCombatEntityId = target.getId();
+			pendingCombatSlot = bestSlot;
+			combatSwitchAt = now + randomDelayNanos();
 		}
-
-		long delay = randomDelayNanos();
-		if (delay == 0L) {
-			InventoryUtils.setInvSlot(bestSlot);
-			clearPendingCombat();
-			return;
-		}
-
-		pendingCombatEntityId = target.getId();
-		pendingCombatSlot = bestSlot;
-		combatSwitchAt = now + delay;
 		event.cancel();
 	}
 
@@ -223,7 +220,7 @@ public final class AutoTool extends Module implements TickListener, AttackListen
 		}
 
 		if (now >= blockSwitchAt) {
-			InventoryUtils.setInvSlot(bestSlot);
+			requestMiningSlot(bestSlot);
 			clearPendingBlock();
 		}
 	}
@@ -248,7 +245,7 @@ public final class AutoTool extends Module implements TickListener, AttackListen
 
 		int bestSlot = findBestMiningSlot(state);
 		if (bestSlot != mc.player.getInventory().getSelectedSlot()) {
-			InventoryUtils.setInvSlot(bestSlot);
+			requestMiningSlot(bestSlot);
 		}
 		clearPendingBlock();
 	}
@@ -259,6 +256,7 @@ public final class AutoTool extends Module implements TickListener, AttackListen
 		}
 
 		if (!combatSwitching.getValue()
+				|| !mc.options.keyAttack.isDown()
 				|| !(mc.hitResult instanceof EntityHitResult hit)
 				|| hit.getEntity().getId() != pendingCombatEntityId
 				|| !(hit.getEntity() instanceof LivingEntity target)
@@ -272,17 +270,22 @@ public final class AutoTool extends Module implements TickListener, AttackListen
 		}
 
 		int bestSlot = findBestCombatSlot();
-		if (bestSlot != mc.player.getInventory().getSelectedSlot()) {
-			InventoryUtils.setInvSlot(bestSlot);
-		}
-
-		clearPendingCombat();
-		replayingAttack = true;
-		try {
-			((MinecraftClientAccessor) mc).invokeStartAttack();
-		} finally {
-			replayingAttack = false;
-		}
+		var coordinator = Argon.INSTANCE.getActionCoordinator();
+		coordinator.requestHotbar(this, bestSlot, ActionPriorities.IMMEDIATE_COMBAT,
+				ActionLifetime.TIMED, 2, "AutoTool combat weapon", false, null);
+		coordinator.requestAttack(this, target, ActionPriorities.IMMEDIATE_COMBAT,
+				"AutoTool replay delayed attack", false, true,
+				() -> mc.hitResult instanceof EntityHitResult current
+						&& current.getEntity() == target && isValidCombatTarget(target),
+				() -> {
+					replayingAttack = true;
+					try {
+						((MinecraftClientAccessor) mc).invokeStartAttack();
+					} finally {
+						replayingAttack = false;
+						clearPendingCombat();
+					}
+				});
 		return true;
 	}
 
@@ -407,6 +410,7 @@ public final class AutoTool extends Module implements TickListener, AttackListen
 	}
 
 	private boolean isValidCombatTarget(LivingEntity target) {
+		if (target instanceof Player player) return WorldUtils.isValidCombatAttackTarget(player);
 		return target != mc.player && target.isAlive() && !target.isRemoved() && target.isAttackable();
 	}
 
@@ -441,11 +445,8 @@ public final class AutoTool extends Module implements TickListener, AttackListen
 
 	private void finishMining() {
 		clearPendingBlock();
-		if (switchBack.getValue() && mc.player != null
-				&& previousMiningSlot >= 0 && previousMiningSlot < 9
-				&& previousMiningSlot != mc.player.getInventory().getSelectedSlot()) {
-			InventoryUtils.setInvSlot(previousMiningSlot);
-		}
+		if (Argon.INSTANCE != null && Argon.INSTANCE.getActionCoordinator() != null)
+			Argon.INSTANCE.getActionCoordinator().release(this, ActionType.HOTBAR);
 		previousMiningSlot = -1;
 	}
 
@@ -456,9 +457,18 @@ public final class AutoTool extends Module implements TickListener, AttackListen
 	}
 
 	private void clearPendingCombat() {
+		if (Argon.INSTANCE != null && Argon.INSTANCE.getActionCoordinator() != null) {
+			Argon.INSTANCE.getActionCoordinator().release(this, ActionType.ATTACK);
+		}
 		pendingCombatEntityId = -1;
 		pendingCombatSlot = -1;
 		combatSwitchAt = 0L;
+	}
+
+	private void requestMiningSlot(int slot) {
+		Argon.INSTANCE.getActionCoordinator().requestHotbar(this, slot,
+				ActionPriorities.MOVEMENT_ASSIST, ActionLifetime.TIMED, 2,
+				"AutoTool mining tool", switchBack.getValue(), null);
 	}
 
 }

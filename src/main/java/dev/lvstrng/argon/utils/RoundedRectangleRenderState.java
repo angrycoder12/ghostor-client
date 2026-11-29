@@ -2,6 +2,7 @@ package dev.lvstrng.argon.utils;
 
 import com.mojang.blaze3d.pipeline.RenderPipeline;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import dev.lvstrng.argon.module.modules.client.ClickGUI;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.navigation.ScreenRectangle;
@@ -87,7 +88,8 @@ public final class RoundedRectangleRenderState implements GuiElementRenderState 
 				Math.max(this.bottomLeft, this.bottomRight));
 		float framebufferScale = framebufferScale(this.pose);
 		this.level = segmentLevel(requestedSegments, largestRadius * framebufferScale);
-		this.antialiasWidth = AA_HALF_WIDTH_PIXELS / framebufferScale;
+		this.antialiasWidth = ClickGUI.antiAliasing.getValue()
+				? AA_HALF_WIDTH_PIXELS / framebufferScale : 0.0F;
 		this.scissorArea = context.scissorStack.peek();
 
 		int boundsLeft = (int) Math.floor(left - antialiasWidth);
@@ -154,10 +156,15 @@ public final class RoundedRectangleRenderState implements GuiElementRenderState 
 			vertex(vertices, pointX(index, solidInset), pointY(index, solidInset), color);
 			vertex(vertices, centerX, centerY, color);
 		}
-		buildRing(vertices, solidInset, -antialiasWidth, color, transparentColor);
+		if (antialiasWidth > 0.0F)
+			buildRing(vertices, solidInset, -antialiasWidth, color, transparentColor);
 	}
 
 	private void buildOutline(VertexConsumer vertices) {
+		if (antialiasWidth <= 0.0F) {
+			buildRing(vertices, 0.0F, outlineWidth, color, color);
+			return;
+		}
 		float outerSolid = antialiasWidth;
 		float innerSolid = Math.max(outerSolid, outlineWidth - antialiasWidth);
 		float innerTransparent = outlineWidth + antialiasWidth;

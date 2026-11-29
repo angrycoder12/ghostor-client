@@ -4,6 +4,7 @@ import dev.lvstrng.argon.event.events.EntityAttackListener;
 import dev.lvstrng.argon.event.events.HudListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
@@ -24,7 +25,7 @@ import net.minecraft.world.entity.player.PlayerSkin;
 import org.joml.Matrix3x2fStack;
 
 /** Displays the player targeted by the latest committed client attack. */
-public final class TargetHud extends Module implements HudListener, EntityAttackListener {
+public final class TargetHud extends Module implements HudListener, EntityAttackListener, WorldStateResettable {
 	private static final int PANEL_WIDTH = 340;
 	private static final int PANEL_HEIGHT = 200;
 	private static final long TIMEOUT_MILLIS = 10_000L;
@@ -38,6 +39,7 @@ public final class TargetHud extends Module implements HudListener, EntityAttack
 	private ClientLevel trackedLevel;
 	private int targetEntityId = -1;
 	private long lastAttackTime;
+	private Player fadingTarget;
 	public static float animation = 1.0F;
 
 	public TargetHud() {
@@ -83,6 +85,7 @@ public final class TargetHud extends Module implements HudListener, EntityAttack
 		Entity entity = event.target;
 		if (entity instanceof Player player && WorldUtils.isValidCombatPlayer(player)) {
 			targetEntityId = player.getId();
+			fadingTarget = player;
 			lastAttackTime = nowMillis();
 			animation = Math.max(animation, 0.15F);
 		}
@@ -91,15 +94,31 @@ public final class TargetHud extends Module implements HudListener, EntityAttack
 	@Override
 	public void onRenderHud(HudEvent event) {
 		Player target = resolveTarget();
-		if (target == null || hudTimeout.getValue() && nowMillis() - lastAttackTime > TIMEOUT_MILLIS) {
+		boolean expired = target != null && hudTimeout.getValue()
+				&& nowMillis() - lastAttackTime > TIMEOUT_MILLIS;
+		if (target == null || expired) {
 			animation = RenderUtils.fast(animation, 1.0F, 15.0F);
+			Player fadeTarget = target != null ? target : fadingTarget;
+			if (fadeTarget != null && animation < 0.999F) {
+				renderTarget(event.context, fadeTarget, panelX(), panelY());
+			} else if (animation >= 0.999F) {
+				fadingTarget = null;
+				if (expired) targetEntityId = -1;
+			}
 			return;
 		}
 
+		fadingTarget = target;
 		animation = RenderUtils.fast(animation, 0.0F, 15.0F);
-		int x = clamp(xCoord.getValueInt(), 0, Math.max(0, mc.getWindow().getWidth() - PANEL_WIDTH));
-		int y = clamp(yCoord.getValueInt(), 0, Math.max(0, mc.getWindow().getHeight() - PANEL_HEIGHT));
-		renderTarget(event.context, target, x, y);
+		renderTarget(event.context, target, panelX(), panelY());
+	}
+
+	private int panelX() {
+		return clamp(xCoord.getValueInt(), 0, Math.max(0, mc.getWindow().getWidth() - PANEL_WIDTH));
+	}
+
+	private int panelY() {
+		return clamp(yCoord.getValueInt(), 0, Math.max(0, mc.getWindow().getHeight() - PANEL_HEIGHT));
 	}
 
 	private void renderTarget(GuiGraphicsExtractor context, Player player, int x, int y) {
@@ -165,7 +184,7 @@ public final class TargetHud extends Module implements HudListener, EntityAttack
 
 		Entity entity = targetEntityId < 0 ? null : mc.level.getEntity(targetEntityId);
 		if (!(entity instanceof Player player) || !WorldUtils.isValidCombatPlayer(player)) {
-			clearTarget();
+			targetEntityId = -1;
 			return null;
 		}
 		return player;
@@ -173,15 +192,19 @@ public final class TargetHud extends Module implements HudListener, EntityAttack
 
 	public static void onWorldChanged() {
 		TargetHud targetHud = instance;
-		if (targetHud != null) {
-			targetHud.clearTarget();
-			targetHud.trackedLevel = null;
-		}
+		if (targetHud != null) targetHud.resetWorldState();
+	}
+
+	@Override
+	public void resetWorldState() {
+		clearTarget();
+		trackedLevel = null;
 	}
 
 	private void clearTarget() {
 		targetEntityId = -1;
 		lastAttackTime = 0;
+		fadingTarget = null;
 		animation = 1.0F;
 	}
 

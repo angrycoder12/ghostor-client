@@ -2,11 +2,16 @@ package dev.lvstrng.argon.module.modules.render.blockesp;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongSet;
+import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.phys.Vec3;
+import java.util.Comparator;
+import java.util.PriorityQueue;
 import java.util.function.Predicate;
 
 /** Match cache for one loaded chunk. */
@@ -44,9 +49,19 @@ public final class BlockEspChunk {
 		return entries.remove(pos.asLong()) != null;
 	}
 
-	public static BlockEspChunk scan(LevelChunk chunk, Predicate<BlockState> matcher, int resultLimit) {
+	public void retainPositions(LongSet retained) {
+		ObjectIterator<Long2ObjectMap.Entry<BlockEspEntry>> iterator = entries.long2ObjectEntrySet().iterator();
+		while (iterator.hasNext()) {
+			if (!retained.contains(iterator.next().getLongKey())) iterator.remove();
+		}
+	}
+
+	public static BlockEspChunk scan(LevelChunk chunk, Predicate<BlockState> matcher,
+			int resultLimit, Vec3 center) {
 		BlockEspChunk result = new BlockEspChunk(chunk.getPos());
 		if (resultLimit <= 0) return result;
+		PriorityQueue<Candidate> nearest = new PriorityQueue<>(Math.min(resultLimit, 128),
+				Comparator.comparingDouble(Candidate::distanceSq).reversed());
 		LevelChunkSection[] sections = chunk.getSections();
 		int minY = chunk.getMinY();
 		int minX = chunk.getPos().getMinBlockX();
@@ -65,9 +80,16 @@ public final class BlockEspChunk {
 						for (int x = 0; x < 16; x++) {
 							BlockState state = section.getBlockState(x, y, z);
 							if (!matcher.test(state)) continue;
-							BlockPos pos = new BlockPos(minX + x, baseY + y, minZ + z);
-							result.put(pos, state);
-							if (result.size() >= resultLimit) return result;
+							double dx = minX + x + 0.5D - center.x;
+							double dy = baseY + y + 0.5D - center.y;
+							double dz = minZ + z + 0.5D - center.z;
+							double distanceSq = dx * dx + dy * dy + dz * dz;
+							if (nearest.size() < resultLimit) {
+								nearest.add(new Candidate(new BlockPos(minX + x, baseY + y, minZ + z), state, distanceSq));
+							} else if (distanceSq < nearest.peek().distanceSq) {
+								nearest.poll();
+								nearest.add(new Candidate(new BlockPos(minX + x, baseY + y, minZ + z), state, distanceSq));
+							}
 						}
 					}
 				}
@@ -75,6 +97,9 @@ public final class BlockEspChunk {
 				section.release();
 			}
 		}
+		for (Candidate candidate : nearest) result.put(candidate.pos, candidate.state);
 		return result;
 	}
+
+	private record Candidate(BlockPos pos, BlockState state, double distanceSq) {}
 }

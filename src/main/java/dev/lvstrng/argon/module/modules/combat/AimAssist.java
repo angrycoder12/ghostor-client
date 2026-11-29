@@ -9,14 +9,23 @@ import dev.lvstrng.argon.module.setting.MinMaxSetting;
 import dev.lvstrng.argon.module.setting.ModeSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.*;
+import dev.lvstrng.argon.utils.combat.PositionPrediction;
 import dev.lvstrng.argon.utils.rotation.Rotation;
+import dev.lvstrng.argon.Argon;
+import dev.lvstrng.argon.utils.action.ActionLifetime;
+import dev.lvstrng.argon.utils.action.ActionPriorities;
+import dev.lvstrng.argon.utils.action.ActionCoordinator.RotationMode;
+import java.util.Comparator;
+import java.util.concurrent.ThreadLocalRandom;
 import net.minecraft.util.Mth;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.glfw.GLFW;
 
-public final class AimAssist extends Module implements HudListener, MouseMoveListener {
+public final class AimAssist extends Module implements HudListener, MouseMoveListener, dev.lvstrng.argon.module.WorldStateResettable {
 	private final BooleanSetting stickyAim = new BooleanSetting(EncryptedString.of("Sticky Aim"), false)
 			.setDescription(EncryptedString.of("Aims at the last attacked player"));
 
@@ -58,11 +67,26 @@ public final class AimAssist extends Module implements HudListener, MouseMoveLis
 
 	private final ModeSetting<PosMode> posMode = new ModeSetting<>(EncryptedString.of("Pos mode"), PosMode.Normal, PosMode.class)
 			.setDescription(EncryptedString.of("Precision of the target position"));
+	private final ModeSetting<TargetPriority> targetPriority = new ModeSetting<>(EncryptedString.of("Target Priority"),
+			TargetPriority.Distance, TargetPriority.class);
+	private final BooleanSetting targetPrediction = new BooleanSetting(EncryptedString.of("Target Prediction"), false);
+	private final NumberSetting predictionTicks = new NumberSetting(EncryptedString.of("Prediction Ticks"), 0, 5, 1, 1)
+			.visibleWhen(targetPrediction::getValue);
+	private final NumberSetting reactionDelay = new NumberSetting(EncryptedString.of("Reaction Delay"), 0, 500, 0, 5)
+			.setDescription(EncryptedString.of("Time in milliseconds before assisting toward a newly selected target"));
+	private final NumberSetting aimVariance = new NumberSetting(EncryptedString.of("Aim Variance"), 0, 2, 0, 0.05)
+			.setDescription(EncryptedString.of("Stable per-target aim offset in degrees"));
 
 	private final TimerUtils timer = new TimerUtils();
 	private final TimerUtils resetSpeed = new TimerUtils();
 	private boolean move;
 	private float pitch, yaw;
+	private int lastChanceTick = Integer.MIN_VALUE;
+	private boolean chancePassed;
+	private Player selectedTarget;
+	private long targetAcquiredAt;
+	private float targetYawOffset;
+	private float targetPitchOffset;
 
 	@SuppressWarnings("unused")
 	public enum PosMode {
@@ -77,13 +101,18 @@ public final class AimAssist extends Module implements HudListener, MouseMoveLis
 		Normal, Smoothstep, EaseOut
 	}
 
+	public enum TargetPriority {
+		Distance, Crosshair, Health, Armor
+	}
+
 	public AimAssist() {
 		super(EncryptedString.of("Aim Assist"),
 				EncryptedString.of("Automatically aims at players for you"),
 				-1,
 				Category.COMBAT);
 
-		addSettings(stickyAim, onlyWeapon, onLeftClick, aimAt, stopAtTargetVertical, stopAtTargetHorizontal, radius, seeOnly, lookAtNearest, fov, pitchSpeed, yawSpeed, speedChange, randomization, yawAssist, pitchAssist, waitFor, lerp, posMode);
+		addSettings(stickyAim, onlyWeapon, onLeftClick, aimAt, stopAtTargetVertical, stopAtTargetHorizontal, radius, seeOnly, lookAtNearest, fov, pitchSpeed, yawSpeed, speedChange, randomization, yawAssist, pitchAssist, waitFor, lerp, posMode,
+				targetPriority, targetPrediction, predictionTicks, reactionDelay, aimVariance);
 	}
 
 	@Override
@@ -96,6 +125,8 @@ public final class AimAssist extends Module implements HudListener, MouseMoveLis
 		eventManager.add(MouseMoveListener.class, this);
 
 		timer.reset();
+		selectedTarget = null;
+		targetAcquiredAt = 0L;
 		super.onEnable();
 	}
 
@@ -103,62 +134,89 @@ public final class AimAssist extends Module implements HudListener, MouseMoveLis
 	public void onDisable() {
 		eventManager.remove(HudListener.class, this);
 		eventManager.remove(MouseMoveListener.class, this);
+		selectedTarget = null;
 		super.onDisable();
 	}
 
 	@Override
 	public void onRenderHud(HudEvent event) {
+		Argon.INSTANCE.getActionCoordinator().release(this, dev.lvstrng.argon.utils.action.ActionType.ROTATION);
 		if (timer.delay(waitFor.getValueFloat()) && !move) {
 			move = true;
 			timer.reset();
 		}
 
-		if (mc.player == null || mc.level == null || mc.gui.screen() != null)
+		if (mc.player == null || mc.level == null || mc.player.isSpectator() || !mc.player.isAlive() || mc.gui.screen() != null) {
+			resetWorldState();
 			return;
+		}
 
 		if (onlyWeapon.getValue() && !WorldUtils.isWeapon(mc.player.getMainHandItem()))
 			return;
 
-		if (onLeftClick.getValue() && GLFW.glfwGetMouseButton(mc.getWindow().handle(), GLFW.GLFW_MOUSE_BUTTON_LEFT) != GLFW.GLFW_PRESS)
+		if (onLeftClick.getValue() && !((dev.lvstrng.argon.imixin.IKeyBinding) mc.options.keyAttack).isActuallyPressed())
 			return;
 
-		Player target = WorldUtils.findNearestPlayer(mc.player, radius.getValueFloat(), seeOnly.getValue(), true);
+		Player target = selectTarget();
 		if (stickyAim.getValue() && mc.player.getLastHurtMob() instanceof Player player
-				&& WorldUtils.isValidCombatPlayer(player) && player.distanceTo(mc.player) < radius.getValue())
+				&& WorldUtils.isValidCombatAimTarget(player)
+				&& player.distanceTo(mc.player) < radius.getValue()
+				&& (!seeOnly.getValue() || mc.player.hasLineOfSight(player)))
 			target = player;
 
 		if (target == null)
+		{
+			selectedTarget = null;
 			return;
+		}
+
+		if (target != selectedTarget) {
+			selectedTarget = target;
+			targetAcquiredAt = System.nanoTime();
+			rollAimVariance();
+		}
+		if ((System.nanoTime() - targetAcquiredAt) / 1_000_000L < reactionDelay.getValueLong()) return;
 
 		if(resetSpeed.delay(speedChange.getValueFloat())) {
 			pitch = pitchSpeed.getRandomValueFloat();
 			yaw = yawSpeed.getRandomValueFloat();
+			rollAimVariance();
 			resetSpeed.reset();
 		}
 
-		Vec3 targetPos = Backtrack.getHittablePosition(
-				target,
-				posMode.isMode(PosMode.Normal) ? 1.0F : RenderUtils.tickProgress());
-
-		if (aimAt.isMode(AimMode.Chest))
-			targetPos = targetPos.add(0, -0.5, 0);
-		else if (aimAt.isMode(AimMode.Legs))
-			targetPos = targetPos.add(0, -1.2, 0);
+		float tickDelta = posMode.isMode(PosMode.Normal) ? 1.0F : RenderUtils.tickProgress();
+		AABB targetBox = Backtrack.getHittableBox(target, tickDelta);
+		if (targetPrediction.getValue()) {
+			Vec3 predicted = PositionPrediction.predict(target, predictionTicks.getValueInt(), true);
+			targetBox = targetBox.move(predicted.subtract(target.position()));
+		}
+		double height = targetBox.getYsize();
+		double targetY = switch (aimAt.getMode()) {
+			case Head -> targetBox.maxY - height * 0.12D;
+			case Chest -> targetBox.minY + height * 0.62D;
+			case Legs -> targetBox.minY + height * 0.28D;
+		};
+		Vec3 targetPos = new Vec3(
+				(targetBox.minX + targetBox.maxX) * 0.5D,
+				targetY,
+				(targetBox.minZ + targetBox.maxZ) * 0.5D);
 
 		if (lookAtNearest.getValue()) {
-			double offsetX = mc.player.getX() - target.getX() > 0 ? 0.29 : -0.29;
-			double offsetZ = mc.player.getZ() - target.getZ() > 0 ? 0.29 : -0.29;
-			targetPos = targetPos.add(offsetX, 0, offsetZ);
+			Vec3 eye = mc.player.getEyePosition();
+			targetPos = new Vec3(Mth.clamp(eye.x, targetBox.minX, targetBox.maxX), targetY,
+					Mth.clamp(eye.z, targetBox.minZ, targetBox.maxZ));
 		}
 
-		Rotation rotation = RotationUtils.getDirection(mc.player, targetPos);
+		Rotation baseRotation = RotationUtils.getDirection(mc.player, targetPos);
+		Rotation rotation = new Rotation(baseRotation.yaw() + targetYawOffset,
+				Mth.clamp(baseRotation.pitch() + targetPitchOffset, -90.0D, 90.0D));
 
 		double angleToRotation = RotationUtils.getAngleToRotation(rotation);
 		if (angleToRotation > (double) fov.getValueInt() / 2)
 			return;
 
-		float yawStrength = yaw / 50;
-		float pitchStrength = pitch / 50;
+		float yawStrength = timeAdjustedStrength(yaw / 50.0F);
+		float pitchStrength = timeAdjustedStrength(pitch / 50.0F);
 
 		float yaw = mc.player.getYRot();
 		float pitch = mc.player.getXRot();
@@ -174,31 +232,83 @@ public final class AimAssist extends Module implements HudListener, MouseMoveLis
 		}
 
 		if (lerp.isMode(LerpMode.EaseOut)) {
-			yaw = (float) easeOutBackDegrees(mc.player.getYRot(), rotation.yaw(), yawStrength * RenderUtils.frameDelta());
-			pitch = (float) easeOutBackDegrees(mc.player.getXRot(), rotation.pitch(), pitchStrength * RenderUtils.frameDelta());
+			yaw = (float) easeOutBackDegrees(mc.player.getYRot(), rotation.yaw(), yawStrength);
+			pitch = (float) easeOutBackDegrees(mc.player.getXRot(), rotation.pitch(), pitchStrength);
 		}
 
-		if (MathUtils.randomInt(1, 100) <= randomization.getValueInt()) {
+		if (lastChanceTick != mc.player.tickCount) {
+			lastChanceTick = mc.player.tickCount;
+			chancePassed = MathUtils.randomInt(1, 100) <= randomization.getValueInt();
+		}
+		if (chancePassed) {
 			if (move) {
-				if (yawAssist.getValue()) {
-					if(stopAtTargetHorizontal.getValue() && WorldUtils.getHitResult(radius.getValue()) instanceof EntityHitResult hitResult && hitResult.getEntity() == target)
-						return;
-
-					mc.player.setYRot(yaw);
-				}
-
-				if (pitchAssist.getValue()) {
-					if(stopAtTargetVertical.getValue() && WorldUtils.getHitResult(radius.getValue()) instanceof EntityHitResult hitResult && hitResult.getEntity() == target)
-						return;
-
-					mc.player.setXRot(pitch);
-				}
+				boolean alreadyOnTarget = WorldUtils.getHitResult(radius.getValue()) instanceof EntityHitResult hitResult
+						&& hitResult.getEntity() == target;
+				float requestedYaw = yawAssist.getValue()
+						&& !(stopAtTargetHorizontal.getValue() && alreadyOnTarget)
+						? yaw : mc.player.getYRot();
+				float requestedPitch = pitchAssist.getValue()
+						&& !(stopAtTargetVertical.getValue() && alreadyOnTarget)
+						? pitch : mc.player.getXRot();
+				Argon.INSTANCE.getActionCoordinator().requestRotation(this,
+						new Rotation(requestedYaw, requestedPitch), RotationMode.VISIBLE,
+						ActionPriorities.PASSIVE_ASSIST, ActionLifetime.CURRENT_TICK, 1,
+						"aim assist target tracking");
 			}
 		}
 	}
 
+	@Override
+	public void resetWorldState() {
+		selectedTarget = null;
+		lastChanceTick = Integer.MIN_VALUE;
+		chancePassed = false;
+		targetAcquiredAt = 0;
+	}
+
+	private Player selectTarget() {
+		Comparator<Player> comparator = switch (targetPriority.getMode()) {
+			case Distance -> Comparator.comparingDouble(player -> player.distanceToSqr(mc.player));
+			case Crosshair -> Comparator.comparingDouble(this::angleTo);
+			case Health -> Comparator.comparingDouble(player -> player.getHealth() + player.getAbsorptionAmount());
+			case Armor -> Comparator.comparingDouble(player -> player.getAttributeValue(Attributes.ARMOR));
+		};
+		return mc.level.players().stream()
+				.filter(WorldUtils::isValidCombatAimTarget)
+				.filter(player -> player.distanceTo(mc.player) <= radius.getValue())
+				.filter(player -> !seeOnly.getValue() || mc.player.hasLineOfSight(player))
+				.filter(player -> fov.getValue() >= 360.0D || angleTo(player) <= fov.getValue() * 0.5D)
+				.min(comparator)
+				.orElse(null);
+	}
+
+	private double angleTo(Player player) {
+		AABB box = Backtrack.getHittableBox(player, RenderUtils.tickProgress());
+		Rotation rotation = RotationUtils.getDirection(mc.player, box.getCenter());
+		double yawDifference = Mth.wrapDegrees(rotation.yaw() - mc.player.getYRot());
+		double pitchDifference = Mth.wrapDegrees(rotation.pitch() - mc.player.getXRot());
+		return Math.hypot(yawDifference, pitchDifference);
+	}
+
+	private void rollAimVariance() {
+		float spread = aimVariance.getValueFloat();
+		if (spread <= 0.0F) {
+			targetYawOffset = 0.0F;
+			targetPitchOffset = 0.0F;
+			return;
+		}
+		targetYawOffset = (float) ThreadLocalRandom.current().nextDouble(-spread, spread);
+		targetPitchOffset = (float) ThreadLocalRandom.current().nextDouble(-spread, spread);
+	}
+
+	private float timeAdjustedStrength(float perTickStrength) {
+		float clamped = Mth.clamp(perTickStrength, 0.0F, 1.0F);
+		float elapsedTicks = Math.max(0.0F, RenderUtils.frameDelta());
+		return (float) (1.0D - Math.pow(1.0D - clamped, elapsedTicks));
+	}
+
 	public float lerp(float delta, float start, float end) {
-		return start + (Mth.wrapDegrees(end - start) * delta);
+		return Mth.rotLerp(delta, start, end);
 	}
 
 	public static double easeOutBackDegrees(double start, double end, float speed) {
@@ -221,6 +331,7 @@ public final class AimAssist extends Module implements HudListener, MouseMoveLis
 
 	@Override
 	public void onMouseMove(MouseMoveEvent event) {
+		Argon.INSTANCE.getActionCoordinator().release(this, dev.lvstrng.argon.utils.action.ActionType.ROTATION);
 		move = false;
 		timer.reset();
 	}

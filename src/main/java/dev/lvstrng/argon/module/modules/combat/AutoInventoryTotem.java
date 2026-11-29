@@ -3,21 +3,22 @@ package dev.lvstrng.argon.module.modules.combat;
 import dev.lvstrng.argon.event.events.TickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.ModeSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
 import dev.lvstrng.argon.utils.EncryptedString;
 import dev.lvstrng.argon.utils.FakeInvScreen;
 import dev.lvstrng.argon.utils.InventoryUtils;
-import dev.lvstrng.argon.utils.TimerUtils;
 import net.minecraft.client.gui.screens.inventory.InventoryScreen;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 
 
-public final class AutoInventoryTotem extends Module implements TickListener {
+public final class AutoInventoryTotem extends Module implements TickListener, WorldStateResettable {
 	public enum Mode {
 		Blatant, Random
 	}
@@ -38,8 +39,9 @@ public final class AutoInventoryTotem extends Module implements TickListener {
 	int clock = -1;
 	int closeClock = -1;
 
-	TimerUtils openTimer = new TimerUtils();
-	TimerUtils closeTimer = new TimerUtils();
+	private int borrowedSlot = -1;
+	private int previousSlot = -1;
+	private LocalPlayer switchingPlayer;
 
 	public AutoInventoryTotem() {
 		super(EncryptedString.of("Auto Inventory Totem"),
@@ -54,21 +56,35 @@ public final class AutoInventoryTotem extends Module implements TickListener {
 		eventManager.add(TickListener.class, this);
 		clock = -1;
 		closeClock = -1;
+		previousSlot = -1;
+		switchingPlayer = null;
 		super.onEnable();
 	}
 
 	@Override
 	public void onDisable() {
 		eventManager.remove(TickListener.class, this);
+		resetRuntimeState();
 		super.onDisable();
 	}
 
 	@Override
+	public void resetWorldState() {
+		resetRuntimeState();
+	}
+
+	@Override
 	public void onTick() {
-		if (shouldOpenScreen() && autoOpen.getValue())
+		if (mc.player == null || mc.gameMode == null) {
+			restoreSelectedSlot();
+			return;
+		}
+
+		if (autoOpen.getValue() && shouldOpenScreen())
 			mc.gui.setScreen(new FakeInvScreen(mc.player));
 
 		if (!(mc.gui.screen() instanceof InventoryScreen || mc.gui.screen() instanceof FakeInvScreen)) {
+			restoreSelectedSlot();
 			clock = -1;
 			closeClock = -1;
 			return;
@@ -85,26 +101,36 @@ public final class AutoInventoryTotem extends Module implements TickListener {
 
 		Inventory inventory = mc.player.getInventory();
 
-		if (autoSwitch.getValue())
-			inventory.setSelectedSlot(totemSlot.getValueInt() - 1);
+		if (autoSwitch.getValue()) {
+			if (previousSlot == -1) {
+				previousSlot = inventory.getSelectedSlot();
+				switchingPlayer = mc.player;
+				borrowedSlot = totemSlot.getValueInt() - 1;
+				InventoryUtils.setInvSlot(borrowedSlot);
+			}
+		} else restoreSelectedSlot();
 
 		if (clock <= 0) {
 			if (mc.player.getOffhandItem().getItem() != Items.TOTEM_OF_UNDYING) {
 				int slot = mode.isMode(Mode.Blatant) ? InventoryUtils.findTotemSlot() : InventoryUtils.findRandomTotemSlot();
 
 				if (slot != -1) {
-					mc.gameMode.handleContainerInput(((InventoryScreen) mc.gui.screen()).getMenu().containerId, slot, 40, ContainerInput.SWAP, mc.player);
+					mc.gameMode.handleContainerInput(((InventoryScreen) mc.gui.screen()).getMenu().containerId,
+							InventoryUtils.inventoryIndexToMenuSlot(slot), 40, ContainerInput.SWAP, mc.player);
+					clock = delay.getValueInt();
 					return;
 				}
 			}
 
 			if(hotbar.getValue()) {
-				ItemStack mainHand = mc.player.getMainHandItem();
+				ItemStack mainHand = inventory.getItem(totemSlot.getValueInt() - 1);
 				if (mainHand.isEmpty() || forceTotem.getValue() && mainHand.getItem() != Items.TOTEM_OF_UNDYING) {
 					int slot = mode.isMode(Mode.Blatant) ? InventoryUtils.findTotemSlot() : InventoryUtils.findRandomTotemSlot();
 
 					if (slot != -1) {
-						mc.gameMode.handleContainerInput(((InventoryScreen) mc.gui.screen()).getMenu().containerId, slot, inventory.getSelectedSlot(), ContainerInput.SWAP, mc.player);
+						mc.gameMode.handleContainerInput(((InventoryScreen) mc.gui.screen()).getMenu().containerId,
+								InventoryUtils.inventoryIndexToMenuSlot(slot), totemSlot.getValueInt() - 1, ContainerInput.SWAP, mc.player);
+						clock = delay.getValueInt();
 						return;
 					}
 				}
@@ -118,9 +144,23 @@ public final class AutoInventoryTotem extends Module implements TickListener {
 				}
 
 				mc.gui.screen().onClose();
+				restoreSelectedSlot();
 				closeClock = stayOpenFor.getValueInt();
 			}
 		}
+	}
+
+	private void restoreSelectedSlot() {
+		if (previousSlot != -1 && mc.player != null && mc.player == switchingPlayer && mc.player.getInventory().getSelectedSlot() == borrowedSlot)
+			InventoryUtils.setInvSlot(previousSlot);
+		previousSlot = -1;
+		switchingPlayer = null;
+	}
+
+	private void resetRuntimeState() {
+		restoreSelectedSlot();
+		clock = -1;
+		closeClock = -1;
 	}
 
 	public boolean shouldCloseScreen() {
@@ -130,6 +170,7 @@ public final class AutoInventoryTotem extends Module implements TickListener {
 	}
 
 	public boolean shouldOpenScreen() {
+		if (mc.gui.screen() != null) return false;
 		if(hotbar.getValue())
 			return (mc.player.getOffhandItem().getItem() != Items.TOTEM_OF_UNDYING || mc.player.getInventory().getItem(totemSlot.getValueInt() - 1).getItem() != Items.TOTEM_OF_UNDYING)
 					&& !(mc.gui.screen() instanceof FakeInvScreen) && InventoryUtils.countItemExceptHotbar(item -> item == Items.TOTEM_OF_UNDYING) != 0;

@@ -63,7 +63,8 @@ public final class PlacementUtils {
 		};
 
 		for (int index = 0; index < neighbors.length; index++) {
-			if (!mc.level.getBlockState(neighbors[index]).isAir()) {
+			var state = mc.level.getBlockState(neighbors[index]);
+			if (!state.canBeReplaced() && !state.getCollisionShape(mc.level, neighbors[index]).isEmpty()) {
 				return new PlacementTarget(target, neighbors[index], faces[index]);
 			}
 		}
@@ -105,7 +106,7 @@ public final class PlacementUtils {
 					yaw, pitch, mc.player.onGround(), mc.player.horizontalCollision));
 
 			BlockHitResult hit = new BlockHitResult(
-					Vec3.atCenterOf(target.support()), target.face(), target.support(), false);
+					Vec3.atCenterOf(target.support()).relative(target.face(), 0.5D), target.face(), target.support(), false);
 			InteractionResult result = mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, hit);
 			if (result.consumesAction()) {
 				mc.player.swing(InteractionHand.MAIN_HAND);
@@ -113,7 +114,7 @@ public final class PlacementUtils {
 			}
 			return false;
 		} finally {
-			if (mc.player != null && previousSlot != mc.player.getInventory().getSelectedSlot()) {
+			if (mc.player != null && slot != previousSlot && slot == mc.player.getInventory().getSelectedSlot()) {
 				InventoryUtils.setInvSlot(previousSlot);
 			}
 		}

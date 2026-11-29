@@ -4,6 +4,7 @@ import dev.lvstrng.argon.event.events.PacketSendListener;
 import dev.lvstrng.argon.event.events.PlayerTickListener;
 import dev.lvstrng.argon.module.Category;
 import dev.lvstrng.argon.module.Module;
+import dev.lvstrng.argon.module.WorldStateResettable;
 import dev.lvstrng.argon.module.setting.BooleanSetting;
 import dev.lvstrng.argon.module.setting.ModeSetting;
 import dev.lvstrng.argon.module.setting.NumberSetting;
@@ -12,20 +13,23 @@ import java.util.Locale;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 
 /**
  * Recreates the supplied NoFall behavior through Ghostor's module, setting,
  * tick, and packet systems. The individual modes intentionally retain their
  * reference thresholds and movement patterns.
  */
-public final class NoFall extends Module implements PlayerTickListener, PacketSendListener {
+public final class NoFall extends Module implements PlayerTickListener, PacketSendListener, WorldStateResettable {
     private final ModeSetting<Mode> mode = new ModeSetting<>(EncryptedString.of("Mode"), Mode.SPOOF, Mode.class);
     private final BooleanSetting onlyOnDamage = new BooleanSetting(EncryptedString.of("Only On Damage"), false);
     private final BooleanSetting smartMode = new BooleanSetting(EncryptedString.of("Smart Mode"), true);
     private final BooleanSetting debugMode = new BooleanSetting(EncryptedString.of("Debug Mode"), false);
     private final NumberSetting fallDistance = new NumberSetting(EncryptedString.of("Fall Distance"), 1, 10, 2.5, .5);
     private final NumberSetting maxDamage = new NumberSetting(EncryptedString.of("Max Damage"), 1, 20, 4, 1);
-    private final NumberSetting packetDelay = new NumberSetting(EncryptedString.of("Packet Delay"), 0, 500, 100, 10);
+    private final NumberSetting packetDelay = new NumberSetting(EncryptedString.of("Packet Delay"), 0, 500, 100, 10)
+			.visibleWhen(() -> mode.isMode(Mode.PACKET));
 
     private int spoofTicks;
     private double lastSpoofDistance;
@@ -45,7 +49,9 @@ public final class NoFall extends Module implements PlayerTickListener, PacketSe
         resetRuntimeState();
         trackedPlayer = mc.player;
         eventManager.add(PlayerTickListener.class, this);
-        eventManager.add(PacketSendListener.class, this);
+		// Transform movement before a lower-priority buffering module such as
+		// FakeLag sees it, so exactly one packet shape is retained.
+		eventManager.add(PacketSendListener.class, this, 200);
         super.onEnable();
     }
 
@@ -57,6 +63,12 @@ public final class NoFall extends Module implements PlayerTickListener, PacketSe
         trackedPlayer = null;
         super.onDisable();
     }
+
+	@Override
+	public void resetWorldState() {
+		resetRuntimeState();
+		trackedPlayer = null;
+	}
 
     @Override
     public void onPlayerTick() {
@@ -87,7 +99,7 @@ public final class NoFall extends Module implements PlayerTickListener, PacketSe
                 case SPOOF -> spoof();
                 case HYPIXEL_SPOOF -> hypixelSpoof();
                 case VERUS -> verus();
-                case PACKET -> packet();
+				case PACKET -> { /* handled by the outgoing movement-packet hook */ }
                 case MATRIX -> matrix();
                 case SPARTAN -> spartan();
                 case AAC -> aac();
@@ -103,14 +115,17 @@ public final class NoFall extends Module implements PlayerTickListener, PacketSe
     }
 
     @Override
-    public void onPacketSend(PacketSendEvent event) {
-        if (sendingSpoofPacket || mc.player == null || mc.level == null || mc.player.isDeadOrDying()) return;
-        if (mode.getMode() != Mode.PACKET || !(event.packet instanceof ServerboundMovePlayerPacket) || !shouldModifyPacket()) return;
+	public void onPacketSend(PacketSendEvent event) {
+        if (event.isCancelled() || sendingSpoofPacket || mc.player == null || mc.level == null || mc.player.isDeadOrDying()) return;
+		if (mode.getMode() != Mode.PACKET || !(event.packet instanceof ServerboundMovePlayerPacket packet)
+				|| !shouldModifyPacket()) return;
+		long now = System.currentTimeMillis();
+		if (now - lastPacketAt < packetDelay.getValueLong()) return;
 
-        // The event cannot replace a packet in-place, so cancel the original
-        // and send one guarded replacement. The guard prevents re-entry.
-        event.cancel();
-        sendGroundPacket(false);
+		// Preserve the original packet's position/rotation shape and change only the ground bit.
+		event.cancel();
+		lastPacketAt = now;
+		sendGroundedCopy(packet);
     }
 
     private void spoof() {
@@ -144,10 +159,6 @@ public final class NoFall extends Module implements PlayerTickListener, PacketSe
         } else if (mc.player.fallDistance - lastSpoofDistance > 2) {
             spoofing = true;
         }
-    }
-
-    private void packet() {
-        if (shouldModifyPacket()) sendGroundPacket(true);
     }
 
     private void matrix() {
@@ -192,7 +203,7 @@ public final class NoFall extends Module implements PlayerTickListener, PacketSe
 
     private void activateNoFall() {
         switch (mode.getMode()) {
-            case PACKET -> sendGroundPacket(false);
+			case PACKET -> sendGroundPacket();
             case SPOOF, HYPIXEL_SPOOF, VERUS, MATRIX, SPARTAN, AAC, VULCAN -> mc.player.setOnGround(true);
         }
     }
@@ -206,26 +217,54 @@ public final class NoFall extends Module implements PlayerTickListener, PacketSe
                 && (!onlyOnDamage.getValue() || predictedDamage() > 0);
     }
 
-    private void sendGroundPacket(boolean applyDelay) {
+	private void sendGroundPacket() {
         if (mc.player == null || mc.getConnection() == null || sendingSpoofPacket) return;
-        long now = System.currentTimeMillis();
-        if (applyDelay && now - lastPacketAt < packetDelay.getValueLong()) return;
-
-        lastPacketAt = now;
+		long now = System.currentTimeMillis();
+		if (now - lastPacketAt < packetDelay.getValueLong()) return;
+		lastPacketAt = now;
         sendingSpoofPacket = true;
         try {
-            mc.getConnection().send(new ServerboundMovePlayerPacket.Pos(
-                    mc.player.getX(), mc.player.getY(), mc.player.getZ(), true, mc.player.horizontalCollision));
+			mc.getConnection().send(new ServerboundMovePlayerPacket.StatusOnly(true, mc.player.horizontalCollision));
         } finally {
             sendingSpoofPacket = false;
         }
     }
 
+	private void sendGroundedCopy(ServerboundMovePlayerPacket packet) {
+		if (mc.player == null || mc.getConnection() == null || sendingSpoofPacket) return;
+		ServerboundMovePlayerPacket grounded;
+		if (packet.hasPosition() && packet.hasRotation()) {
+			grounded = new ServerboundMovePlayerPacket.PosRot(
+					packet.getX(mc.player.getX()), packet.getY(mc.player.getY()), packet.getZ(mc.player.getZ()),
+					packet.getYRot(mc.player.getYRot()), packet.getXRot(mc.player.getXRot()),
+					true, packet.horizontalCollision());
+		} else if (packet.hasPosition()) {
+			grounded = new ServerboundMovePlayerPacket.Pos(
+					packet.getX(mc.player.getX()), packet.getY(mc.player.getY()), packet.getZ(mc.player.getZ()),
+					true, packet.horizontalCollision());
+		} else if (packet.hasRotation()) {
+			grounded = new ServerboundMovePlayerPacket.Rot(
+					packet.getYRot(mc.player.getYRot()), packet.getXRot(mc.player.getXRot()),
+					true, packet.horizontalCollision());
+		} else {
+			grounded = new ServerboundMovePlayerPacket.StatusOnly(true, packet.horizontalCollision());
+		}
+		sendingSpoofPacket = true;
+		try {
+			mc.getConnection().send(grounded);
+		} finally {
+			sendingSpoofPacket = false;
+		}
+	}
+
     private double predictedDamage() {
-        if (mc.player == null || mc.player.onGround() || mc.player.fallDistance <= 3) return 0;
-        double damage = (mc.player.fallDistance - 3) * .5;
-        damage *= 1 - mc.player.getArmorValue() * .04;
-        return Math.max(0, damage);
+		if (mc.player == null || mc.player.onGround()) return 0;
+		double fallPower = mc.player.fallDistance + 1.0E-6D
+				- mc.player.getAttributeValue(Attributes.SAFE_FALL_DISTANCE);
+		double damage = fallPower * mc.player.getAttributeValue(Attributes.FALL_DAMAGE_MULTIPLIER);
+		// LivingEntity#calculateFallDamage uses floor after adding the same tiny
+		// epsilon in calculateFallPower.
+		return Math.max(0, Mth.floor(damage));
     }
 
     private void debugInfo() {
